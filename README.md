@@ -7,10 +7,15 @@ The transport core is generic OSC; the v1 conventions are shaped for
 - **Tempo sync** — Bitwig's BPM is sent as `/lx/tempo/setBPM`, and while the transport
   plays, each beat is sent as `/lx/tempo/beat <absolute 1-indexed beat>`. With
   Chromatik's Tempo clock source set to **OSC**, Chromatik locks to Bitwig's clock.
-- **Remote controls → macro knobs** — the selected device's remote-controls page
-  (8 knobs) is sent to a global LX Macro Knobs modulator: values to
-  `/lx/modulation/Knobs/macro1..8` (normalized 0–1) and knob names to
-  `/lx/modulation/Knobs/label1..8`, so Chromatik's macro labels mirror Bitwig.
+- **Remote controls → any parameter** — the selected device's remote-controls page
+  (8 knobs) routes knob-by-knob to full OSC parameter paths you set per-project in
+  Bitwig's **Studio I/O panel** ("OSC Knob Targets", saved in the Bitwig project).
+  There is no fixed base path: a knob can drive a macro on any modulator at any
+  level (`/lx/modulation/Globals/macro1`, a knob inside a channel or pattern), a
+  channel fader (`/lx/mixer/channel/5/fader`), or any other OSC-addressable
+  parameter. Values are sent as normalized 0–1 floats. When a target is a macro
+  (`…/macroN`), the Bitwig knob's name is also mirrored onto the modulator's
+  matching `…/labelN`.
 
 No MIDI ports, no hardware — it appears in Bitwig as a controller with only a
 preferences panel.
@@ -28,17 +33,19 @@ mvn package -Pinstall   # also copies it to ~/Documents/Bitwig Studio/Extensions
 ## Setup
 
 **Bitwig**: Settings → Controllers → Add Controller → vendor **lx-mcp**, model
-**OSC Bridge** (no auto-detect — add it manually). Preferences let you set the OSC
-target host/port (default `127.0.0.1:3030`, Chromatik's default OSC receive port),
-the macro base path, and toggles for the tempo and remote-control streams.
+**OSC Bridge** (no auto-detect — add it manually). Preferences hold the OSC
+target host/port (default `127.0.0.1:3030`, Chromatik's default OSC receive port)
+and toggles for the tempo and remote-control streams. Knob routing lives in the
+**Studio I/O panel** (per-project): paste each knob's target OSC path there.
 
 **Chromatik**:
 
 1. Enable OSC input (RX) on port 3030.
 2. To slave the clock: set Tempo → clock source to **OSC**.
-3. For the knobs: add a global **Macro Knobs** modulator, keep its default label
-   **Knobs** (or change the extension's "Macro base path" preference to match its
-   canonical path). Map the macros onto whatever should move.
+3. Find a target's OSC path (e.g. a Macro Knobs modulator's `…/macro1`) and paste
+   it into the matching "Knob N" field in Bitwig's Studio I/O panel. Modulator
+   addresses use their label, e.g. a MacroKnobs modulator named "Globals" is
+   `/lx/modulation/Globals/macro1..8`.
 
 ## Design notes / roadmap
 
