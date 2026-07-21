@@ -253,6 +253,45 @@ input, button, select { font-family: inherit; font-size: inherit; color: inherit
   gap: var(--space-4);
   background: var(--surface-raised);
 }
+.panel-head.panel-head-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-3);
+}
+.panel-head-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+.chip-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.chip {
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-3);
+  color: var(--text-dim);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  cursor: pointer;
+  line-height: 1.6;
+}
+.chip:hover { border-color: var(--accent-border); background: var(--surface-hover); }
+.chip.active {
+  background: var(--accent-dim);
+  border-color: var(--accent-border);
+  color: var(--accent-strong);
+}
+.chip-count {
+  margin-left: var(--space-2);
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
 .panel-head h2 {
   font-size: var(--text-xs);
   text-transform: uppercase;
@@ -538,6 +577,20 @@ tr.remote-row:hover .clear-btn,
 }
 .tree-name { color: var(--accent); font-size: var(--text-sm); font-weight: 500; }
 .tree-comp-label { color: var(--text-dim); font-size: var(--text-sm); }
+.macro-group-path {
+  color: var(--text-faint);
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+}
+.macro-empty-msg {
+  padding: var(--space-7) var(--space-6);
+  color: var(--text-faint);
+  text-align: center;
+  font-size: var(--text-sm);
+  max-width: 44ch;
+  margin: 0 auto;
+  line-height: 1.5;
+}
 .tree-count {
   color: var(--text-faint);
   font-size: var(--text-xs);
