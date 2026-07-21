@@ -66,16 +66,18 @@ export function StatusBar({ snapshot, paramsCache, onOscTargetSaved }: Props) {
   }
 
   return (
-    <div id="statusbar">
-      <span className="brand">OSC Bridge</span>
+    <div className="statusbar">
+      <span className="statusbar__brand">
+        OSC <span className="statusbar__brand-accent">Bridge</span>
+      </span>
       <div className="stat">
-        <span>target</span>
+        <span className="stat-label">target</span>
         {!editingTarget && (
-          <span id="osc-target-display" onClick={startEditTarget}>
+          <span className="target-display" onClick={startEditTarget}>
             {snapshot ? `${snapshot.osc.host}:${snapshot.osc.port}` : '…'}
           </span>
         )}
-        <span id="osc-target-edit" className={editingTarget ? 'visible' : ''}>
+        <span className={'target-edit' + (editingTarget ? ' is-visible' : '')}>
           <input
             ref={hostInputRef}
             className="host"
@@ -97,20 +99,18 @@ export function StatusBar({ snapshot, paramsCache, onOscTargetSaved }: Props) {
             cancel
           </button>
         </span>
-        <span className={'badge' + (restartBadge ? ' visible' : '')}>re-enable controller to apply</span>
+        <span className={'badge' + (restartBadge ? ' is-visible' : '')}>re-enable controller to apply</span>
       </div>
       <div className="stat">
-        <span>sends</span>
-        <span className="val">{snapshot ? snapshot.osc.totalSends : 0}</span>
+        <span className="stat-label">sends</span>
+        <span className="stat-value">{snapshot ? snapshot.osc.totalSends : 0}</span>
       </div>
       <div className="stat">
         <span className={chromatikDotClass}></span>
         <span>{chromatikLabel}</span>
       </div>
       <div className="spacer"></div>
-      <div id="toast" className={kind}>
-        {message}
-      </div>
+      <div className={'toast' + (kind ? ' ' + kind : '')}>{message}</div>
     </div>
   );
 }

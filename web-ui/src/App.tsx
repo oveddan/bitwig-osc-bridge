@@ -10,6 +10,7 @@ import {
 } from './api';
 import { StatusBar } from './components/StatusBar';
 import { RemotesPanel } from './components/RemotesPanel';
+import { ProbesPanel } from './components/ProbesPanel';
 import { SlotsPanel } from './components/SlotsPanel';
 import { ChromatikTree } from './components/ChromatikTree';
 import { ToastContext, useToastState } from './hooks/useToast';
@@ -147,22 +148,44 @@ export default function App() {
   return (
     <ToastContext.Provider value={toastApi}>
       <StatusBar snapshot={snapshot} paramsCache={paramsCache} onOscTargetSaved={refetchStateSoon} />
-      <div id="main">
-        <div className="panel" id="left">
-          <RemotesPanel
-            snapshot={snapshot}
-            selectedCoord={selectedCoord}
-            flashCoord={flashCoord}
-            onFlashDone={() => setFlashCoord(null)}
-            onSelect={selectRemote}
-            onRefetch={refetchStateSoon}
-          />
+      <div className="layout">
+        {(snapshot.probes ?? []).length > 0 ? (
+          <div className="col col-probes">
+            <div className="card">
+              <ProbesPanel
+                snapshot={snapshot}
+                selectedCoord={selectedCoord}
+                flashCoord={flashCoord}
+                onFlashDone={() => setFlashCoord(null)}
+                onSelect={selectRemote}
+                onRefetch={refetchStateSoon}
+              />
+            </div>
+          </div>
+        ) : null}
+
+        <div className="col col-remotes">
+          <div className="card">
+            <RemotesPanel
+              snapshot={snapshot}
+              selectedCoord={selectedCoord}
+              flashCoord={flashCoord}
+              onFlashDone={() => setFlashCoord(null)}
+              onSelect={selectRemote}
+              onRefetch={refetchStateSoon}
+            />
+          </div>
         </div>
 
-        <div className="panel" id="right">
-          <div className="panel" id="right-top">
+        <div className="col col-aside">
+          <div className="card card-slots">
             <div className="panel-head">
               <h2>Mapping Slots</h2>
+            </div>
+            <div className="hint">
+              coord syntax: <code>t1.k1</code> or <code>t1.d1.k1</code> for device remotes, <code>p1.k1</code> for
+              probes — add an optional page segment for remote pages 2+, e.g. <code>t1.d1.p2.k1</code> (page 1 may
+              omit <code>.p1</code>)
             </div>
             <div className="panel-body">
               <SlotsPanel
@@ -173,7 +196,7 @@ export default function App() {
               />
             </div>
           </div>
-          <div className={'panel' + (snapshot.chromatikEnabled ? '' : ' hidden')} id="right-bottom">
+          <div className={'card card-chromatik' + (snapshot.chromatikEnabled ? '' : ' is-hidden')}>
             <ChromatikTree
               chromatikEnabled={snapshot.chromatikEnabled}
               paramsCache={paramsCache}

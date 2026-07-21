@@ -76,7 +76,7 @@ function SlotRow({
   return (
     <div>
       <div className="slot-row">
-        <span className="idx">{index + 1}</span>
+        <span className="slot-idx">{index + 1}</span>
         <input
           ref={inputRef}
           type="text"

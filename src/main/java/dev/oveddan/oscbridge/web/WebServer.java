@@ -62,8 +62,12 @@ public final class WebServer {
       Consumer<String[]> setAllSlots, // exactly 16 entries
       BiFunction<String, String, Integer> bindSlot, // (coord, oscAddress) -> 1-based slot or -1 if full
       BiConsumer<String, Integer> setOscTarget,
+      Consumer<Integer> captureProbe, // 0-based probe index
+      Consumer<Integer> releaseProbe, // 0-based probe index
+      BiConsumer<Integer, Integer> setProbePage, // (0-based probe index, 0-based page index)
       Pattern slotPattern,
       int numSlots,
+      int numProbes,
       ChromatikClient chromatikClient) throws IOException {
 
     HttpServer bound;
@@ -102,6 +106,11 @@ public final class WebServer {
       handleOscTarget(exchange, mutationSubmitter, setOscTarget);
     });
 
+    this.server.createContext("/api/probes", exchange -> {
+      handleProbes(exchange, snapshotSupplier, mutationSubmitter, captureProbe, releaseProbe,
+        setProbePage, numProbes);
+    });
+
     this.server.createContext("/api/chromatik/params", exchange -> {
       handleChromatikParams(exchange, snapshotSupplier, chromatikClient);
     });
@@ -128,8 +137,31 @@ public final class WebServer {
         "coord", r.coord(),
         "trackName", r.trackName(),
         "deviceName", r.deviceName(),
+        "pageIndex", r.pageIndex(),
+        "pageName", r.pageName(),
         "knobName", r.knobName(),
         "boundPath", r.boundPath()));
+    }
+    final List<Object> probes = new ArrayList<>();
+    for (Snapshot.Probe p : s.probes) {
+      final List<Object> knobs = new ArrayList<>();
+      for (Snapshot.ProbeKnob k : p.knobs()) {
+        knobs.add(Json.obj(
+          "name", k.name(),
+          "exists", k.exists(),
+          "boundPath", k.boundPath()));
+      }
+      probes.add(Json.obj(
+        "index", p.index(),
+        "pinned", p.pinned(),
+        "trackName", p.trackName(),
+        "chainName", p.chainName(),
+        "deviceName", p.deviceName(),
+        "deviceExists", p.deviceExists(),
+        "pageName", p.pageName(),
+        "pageIndex", p.pageIndex(),
+        "pageNames", p.pageNames(),
+        "knobs", knobs));
     }
     return Json.obj(
       "remotes", remotes,
@@ -139,7 +171,8 @@ public final class WebServer {
         "port", s.osc.port(),
         "totalSends", s.osc.totalSends()),
       "chromatikEnabled", s.chromatikEnabled,
-      "httpPort", s.httpPort);
+      "httpPort", s.httpPort,
+      "probes", probes);
   }
 
   private void handleSlots(
@@ -216,7 +249,8 @@ public final class WebServer {
     final String text = textVal == null ? "" : String.valueOf(textVal);
     if (!isValidSlotText(text, slotPattern)) {
       sendError(exchange, 400, "invalid_slot",
-        "text must be blank or match 't<track>[.d<device>].k<knob> /osc/path': " + text);
+        "text must be blank or match 't<track>[.d<device>][.p<page>].k<knob> /osc/path' "
+          + "(e.g. t1.k1, t1.d1.k2, t1.d1.p2.k1, p1.k3): " + text);
       return;
     }
     try {
@@ -304,6 +338,106 @@ public final class WebServer {
       return;
     }
     sendJson(exchange, 200, Json.obj("restartRequired", true));
+  }
+
+  /**
+   * Routes {@code /api/probes/{n}/capture}, {@code /release}, and {@code /page}.
+   * {@code n} is a 1-based probe number, validated against {@code numProbes}
+   * before any mutation is submitted.
+   */
+  private void handleProbes(
+      HttpExchange exchange,
+      Supplier<Snapshot> snapshotSupplier,
+      MutationSubmitter mutationSubmitter,
+      Consumer<Integer> captureProbe,
+      Consumer<Integer> releaseProbe,
+      BiConsumer<Integer, Integer> setProbePage,
+      int numProbes) throws IOException {
+    final String path = exchange.getRequestURI().getPath();
+    final String remainder = path.substring("/api/probes".length());
+    final String trimmed = remainder.startsWith("/") ? remainder.substring(1) : remainder;
+    final String[] parts = trimmed.split("/", 2);
+    if (parts.length != 2 || parts[0].isEmpty()) {
+      sendError(exchange, 404, "not_found", "no such route");
+      return;
+    }
+    final int probe1based;
+    try {
+      probe1based = Integer.parseInt(parts[0]);
+    } catch (NumberFormatException e) {
+      sendError(exchange, 404, "not_found", "no such route");
+      return;
+    }
+    if (probe1based < 1 || probe1based > numProbes) {
+      sendError(exchange, 404, "not_found",
+        "probe index must be between 1 and " + numProbes);
+      return;
+    }
+    final int probe0based = probe1based - 1;
+    final String action = parts[1];
+
+    switch (action) {
+      case "capture" -> {
+        if (!requireMethod(exchange, "POST")) {
+          return;
+        }
+        try {
+          mutationSubmitter.submit(() -> {
+            captureProbe.accept(probe0based);
+            return null;
+          });
+        } catch (MutationTimeoutException e) {
+          sendError(exchange, 504, "mutation_timeout", e.getMessage());
+          return;
+        }
+        sendJson(exchange, 200, Json.obj("ok", true));
+      }
+      case "release" -> {
+        if (!requireMethod(exchange, "POST")) {
+          return;
+        }
+        try {
+          mutationSubmitter.submit(() -> {
+            releaseProbe.accept(probe0based);
+            return null;
+          });
+        } catch (MutationTimeoutException e) {
+          sendError(exchange, 504, "mutation_timeout", e.getMessage());
+          return;
+        }
+        sendJson(exchange, 200, Json.obj("ok", true));
+      }
+      case "page" -> {
+        if (!requireMethod(exchange, "PUT")) {
+          return;
+        }
+        final Map<String, Object> body = readJsonBody(exchange);
+        if (body == null) {
+          return;
+        }
+        final Object indexVal = body.get("index");
+        if (!(indexVal instanceof Number)) {
+          sendError(exchange, 400, "invalid_body", "expected {\"index\": 0-based page index}");
+          return;
+        }
+        final int pageIndex = ((Number) indexVal).intValue();
+        if (pageIndex < 0) {
+          sendError(exchange, 400, "invalid_index", "index must be >= 0");
+          return;
+        }
+        try {
+          mutationSubmitter.submit(() -> {
+            setProbePage.accept(probe0based, pageIndex);
+            return null;
+          });
+        } catch (MutationTimeoutException e) {
+          sendError(exchange, 504, "mutation_timeout", e.getMessage());
+          return;
+        }
+        sendJson(exchange, 200, Json.obj("ok", true));
+      }
+      default -> sendError(exchange, 404, "not_found", "no such route");
+    }
   }
 
   private void handleChromatikParams(
