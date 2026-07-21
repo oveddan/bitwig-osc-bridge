@@ -184,7 +184,7 @@ public class OscBridgeExtension extends ControllerExtension {
   }
 
   private void printInventory() {
-    host.println("=== OSC Bridge remotes inventory ===");
+    final StringBuilder out = new StringBuilder("=== OSC Bridge remotes inventory ===\n");
     int shown = 0;
     for (int t = 0; t < NUM_TRACKS; t++) {
       final Track track = this.trackBank.getItemAt(t);
@@ -198,7 +198,7 @@ public class OscBridgeExtension extends ControllerExtension {
             continue;
           }
           final String bound = this.bindings[t][d][k];
-          host.println(String.format("t%d.d%d.k%d  %-20s %-20s %-16s %s",
+          out.append(String.format("t%d.d%d.k%d  %-20s %-20s %-16s %s%n",
             t + 1, d + 1, k + 1,
             trunc(track.name().get()), deviceName(t, d), trunc(knob.name().get()),
             bound == null ? "" : "-> " + bound));
@@ -206,8 +206,24 @@ public class OscBridgeExtension extends ControllerExtension {
         }
       }
     }
-    host.println("=== " + shown + " remotes (banks: " + NUM_TRACKS + " tracks x "
-      + NUM_DEVICES + " devices; deeper items not shown) ===");
+    out.append("=== ").append(shown).append(" remotes (banks: ").append(NUM_TRACKS)
+      .append(" tracks x ").append(NUM_DEVICES).append(" devices; deeper items not shown) ===");
+    emit(out.toString(), "remotes.txt");
+  }
+
+  /** println goes to the controller console; the file copy makes output readable by tooling. */
+  private void emit(String text, String fileName) {
+    for (String line : text.split("\n")) {
+      host.println(line);
+    }
+    try {
+      final java.nio.file.Path dir =
+        java.nio.file.Paths.get(System.getProperty("user.home"), ".bitwig-osc-bridge");
+      java.nio.file.Files.createDirectories(dir);
+      java.nio.file.Files.writeString(dir.resolve(fileName), text + "\n");
+    } catch (Exception e) {
+      host.errorln("OSC Bridge: could not write " + fileName + ": " + e.getMessage());
+    }
   }
 
   private String deviceName(int t, int d) {
@@ -216,13 +232,14 @@ public class OscBridgeExtension extends ControllerExtension {
 
   private void printStats() {
     final long elapsed = Math.max(1, System.currentTimeMillis() - this.statsSinceMs);
-    host.println("=== OSC Bridge send stats (" + (elapsed / 1000.0) + "s window) ===");
+    final StringBuilder out =
+      new StringBuilder("=== OSC Bridge send stats (" + (elapsed / 1000.0) + "s window) ===\n");
     for (int t = 0; t < NUM_TRACKS; t++) {
       for (int d = 0; d < NUM_DEVICES; d++) {
         for (int k = 0; k < NUM_KNOBS; k++) {
           final long count = this.updateCounts[t][d][k];
           if (count > 0) {
-            host.println(String.format("t%d.d%d.k%d  %d updates, %.1f/sec -> %s",
+            out.append(String.format("t%d.d%d.k%d  %d updates, %.1f/sec -> %s%n",
               t + 1, d + 1, k + 1, count, count * 1000.0 / elapsed,
               this.bindings[t][d][k]));
             this.updateCounts[t][d][k] = 0;
@@ -231,6 +248,7 @@ public class OscBridgeExtension extends ControllerExtension {
       }
     }
     this.statsSinceMs = System.currentTimeMillis();
+    emit(out.toString(), "stats.txt");
   }
 
   private static String trunc(String s) {
