@@ -13,6 +13,7 @@ import com.bitwig.extension.controller.api.DeviceBank;
 import com.bitwig.extension.controller.api.DocumentState;
 import com.bitwig.extension.controller.api.Preferences;
 import com.bitwig.extension.controller.api.RemoteControl;
+import com.bitwig.extension.controller.api.SettableRangedValue;
 import com.bitwig.extension.controller.api.SettableStringValue;
 import com.bitwig.extension.controller.api.Track;
 import com.bitwig.extension.controller.api.TrackBank;
@@ -72,20 +73,26 @@ public class OscBridgeExtension extends ControllerExtension {
     this.oscModule = host.getOscModule();
     this.statsSinceMs = System.currentTimeMillis();
 
+    // oscModule.connectToUdpServer() may only be called synchronously during
+    // init() — not from a settings observer, even one fired for the initial
+    // value, since those callbacks are dispatched after init() returns. So we
+    // read the saved/default host+port directly and connect once, here.
     final Preferences prefs = host.getPreferences();
     final SettableStringValue hostSetting =
       prefs.getStringSetting("Host", "OSC Target", 40, targetHost);
+    final SettableRangedValue portSetting =
+      prefs.getNumberSetting("Port", "OSC Target", 1, 65535, 1, "", targetPort);
+    this.targetHost = hostSetting.get().trim();
+    this.targetPort = (int) portSetting.getRaw();
+
     hostSetting.addValueObserver(value -> {
       this.targetHost = value.trim();
-      reconnect();
+      notifyRestartNeeded();
     });
-    prefs.getNumberSetting("Port", "OSC Target", 1, 65535, 1, "", targetPort)
-      .addRawValueObserver(value -> {
-        this.targetPort = (int) value;
-        reconnect();
-      });
-    prefs.getSignalSetting("Connection", "OSC Target", "Reconnect")
-      .addSignalObserver(this::reconnect);
+    portSetting.addRawValueObserver(value -> {
+      this.targetPort = (int) value;
+      notifyRestartNeeded();
+    });
     prefs.getSignalSetting("Inventory", "Remotes", "Print remotes")
       .addSignalObserver(this::printInventory);
     prefs.getSignalSetting("Stats", "Remotes", "Print OSC stats")
@@ -133,7 +140,7 @@ public class OscBridgeExtension extends ControllerExtension {
         });
     }
 
-    reconnect();
+    connect();
     host.showPopupNotification("OSC Bridge → " + this.targetHost + ":" + this.targetPort);
   }
 
@@ -233,15 +240,22 @@ public class OscBridgeExtension extends ControllerExtension {
     return s.length() <= 20 ? s : s.substring(0, 19) + "…";
   }
 
-  private void reconnect() {
+  /** Must only run synchronously inside init() — a host API restriction. */
+  private void connect() {
     try {
       this.osc = this.oscModule.connectToUdpServer(this.targetHost, this.targetPort, null);
       rebuildBindings();
     } catch (Exception e) {
       this.osc = null;
-      host.errorln("OSC Bridge: cannot reach " + this.targetHost + ":" + this.targetPort
-        + " — " + e.getMessage());
+      host.errorln("OSC Bridge: cannot open OSC connection to " + this.targetHost
+        + ":" + this.targetPort + " — " + e.getMessage());
     }
+  }
+
+  private void notifyRestartNeeded() {
+    host.showPopupNotification(
+      "OSC Bridge: target changed to " + this.targetHost + ":" + this.targetPort
+        + " — re-enable the controller to apply");
   }
 
   private void send(String address, Object... args) {
