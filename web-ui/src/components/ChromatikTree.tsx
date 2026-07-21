@@ -1,6 +1,16 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import type { ChromatikParam, ChromatikParamsResponse } from '../api';
-import { buildParamTree, computeFilterMatches, mergeChain, type ParamNode } from '../paramTree';
+import {
+  buildMacroGroups,
+  buildParamTree,
+  computeFilterMatches,
+  mergeChain,
+  paramCategory,
+  paramMatchesFilter,
+  type MacroGroup,
+  type ParamCategory,
+  type ParamNode,
+} from '../paramTree';
 
 interface Props {
   chromatikEnabled: boolean;
@@ -13,14 +23,97 @@ type Row =
   | { kind: 'param'; key: string; param: ChromatikParam; depth: number }
   | { kind: 'tree'; key: string; names: string[]; target: ParamNode; depth: number; expanded: boolean };
 
+type MacroRow =
+  | { kind: 'group'; key: string; group: MacroGroup; expanded: boolean }
+  | { kind: 'param'; key: string; param: ChromatikParam };
+
+type Mode = 'macros' | 'all';
+
+const CATEGORY_CHIPS: { category: ParamCategory; label: string }[] = [
+  { category: 'knob', label: 'Knobs' },
+  { category: 'trigger', label: 'Triggers' },
+  { category: 'enum', label: 'Enums & selectors' },
+  { category: 'other', label: 'Other' },
+];
+
+const DEFAULT_CATEGORIES = new Set<ParamCategory>(['knob', 'trigger']);
+
 export function ChromatikTree({ chromatikEnabled, paramsCache, onRefresh, onBindParam }: Props) {
+  const [mode, setMode] = useState<Mode>('macros');
   const [filter, setFilter] = useState('');
   const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({});
+  const [collapsedMacroGroups, setCollapsedMacroGroups] = useState<Record<string, boolean>>({});
+  const [categories, setCategories] = useState<Set<ParamCategory>>(DEFAULT_CATEGORIES);
 
+  const allParams = useMemo(
+    () => (!paramsCache || paramsCache === 'unreachable' ? [] : Array.isArray(paramsCache.params) ? paramsCache.params : []),
+    [paramsCache],
+  );
+
+  // Building the full tree is a scan over all params (~35k in the real
+  // rig), so it's skipped entirely unless the user is actually in 'all'
+  // mode — otherwise every macro-mode render (and every keystroke in the
+  // search box) would pay for a tree nobody looks at.
   const root = useMemo(() => {
+    if (mode !== 'all') return null;
     if (!paramsCache || paramsCache === 'unreachable') return null;
-    return buildParamTree(Array.isArray(paramsCache.params) ? paramsCache.params : []);
-  }, [paramsCache]);
+    const filtered = allParams.filter((p) => categories.has(paramCategory(p)));
+    return buildParamTree(filtered);
+  }, [mode, paramsCache, allParams, categories]);
+
+  // Macro extraction + grouping is a full scan over all params (~35k in the
+  // real rig), so it's memoized purely on [allParams] — independent of mode
+  // and search, which are cheap to re-derive from the small (~304) result.
+  const macroGroups = useMemo(() => buildMacroGroups(allParams), [allParams]);
+
+  const macroFilteredGroups = useMemo(() => {
+    const f = filter.trim().toLowerCase();
+    if (!f) return macroGroups;
+    const out: MacroGroup[] = [];
+    for (const g of macroGroups) {
+      const params = g.params.filter((p) => paramMatchesFilter(p, f));
+      if (params.length) out.push({ ...g, params });
+    }
+    return out;
+  }, [macroGroups, filter]);
+
+  function toggleCategory(category: ParamCategory) {
+    setCategories((prev) => {
+      const next = new Set(prev);
+      if (next.has(category)) {
+        next.delete(category);
+      } else {
+        next.add(category);
+      }
+      return next;
+    });
+  }
+
+  function isMacroGroupCollapsed(path: string): boolean {
+    // Macro groups start expanded — with only ~38 of them there's no need
+    // to make the user click twice to see K1..K8.
+    return collapsedMacroGroups[path] ?? false;
+  }
+
+  function toggleMacroGroupCollapsed(path: string) {
+    if (filter.trim()) return; // don't mutate collapse state while filtering
+    setCollapsedMacroGroups((prev) => ({ ...prev, [path]: !isMacroGroupCollapsed(path) }));
+  }
+
+  const macroRows: MacroRow[] = useMemo(() => {
+    const out: MacroRow[] = [];
+    for (const g of macroFilteredGroups) {
+      const expanded = filter.trim() ? true : !isMacroGroupCollapsed(g.componentPath);
+      out.push({ kind: 'group', key: 'mgroup:' + g.componentPath, group: g, expanded });
+      if (expanded) {
+        for (const p of g.params) {
+          out.push({ kind: 'param', key: 'mparam:' + p.oscAddress, param: p });
+        }
+      }
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [macroFilteredGroups, filter, collapsedMacroGroups]);
 
   function isNodeCollapsed(path: string, depth: number): boolean {
     if (Object.prototype.hasOwnProperty.call(collapsedNodes, path)) {
@@ -34,8 +127,11 @@ export function ChromatikTree({ chromatikEnabled, paramsCache, onRefresh, onBind
     setCollapsedNodes((prev) => ({ ...prev, [path]: !isNodeCollapsed(path, depth) }));
   }
 
-  const rows: Row[] = useMemo(() => {
-    if (!root) return [];
+  // Guarded on mode for the same reason as `root` above: this walks the
+  // full tree and re-derives filter matches on every keystroke, which must
+  // not happen while the user is in (default) macro mode.
+  const [rows, matchedCount]: [Row[], number | null] = useMemo(() => {
+    if (mode !== 'all' || !root) return [[], null];
     const f = filter.trim().toLowerCase();
     const matchInfo = f ? computeFilterMatches(root, f) : null;
     const out: Row[] = [];
@@ -63,9 +159,9 @@ export function ChromatikTree({ chromatikEnabled, paramsCache, onRefresh, onBind
       }
     }
     walk(root, 0);
-    return out;
+    return [out, matchInfo ? matchInfo.matchedParams.size : null];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [root, filter, collapsedNodes]);
+  }, [mode, root, filter, collapsedNodes]);
 
   let body: ReactNode;
   if (!chromatikEnabled) {
@@ -83,6 +179,39 @@ export function ChromatikTree({ chromatikEnabled, paramsCache, onRefresh, onBind
         </div>
       </div>
     );
+  } else if (mode === 'macros') {
+    if (macroGroups.length === 0) {
+      body = (
+        <div className="macro-empty-msg">
+          No macro controls found yet.
+          <div style={{ marginTop: 8 }}>
+            Macro modulators (MacroKnobs, MacroTriggers, MacroSwitches) expose knob/trigger slots meant for hardware
+            binding. This list populates automatically once Chromatik has some running.
+          </div>
+        </div>
+      );
+    } else if (macroRows.length === 0) {
+      body = <div className="empty-msg">no matching macros</div>;
+    } else {
+      body = (
+        <>
+          {macroRows.map((row) =>
+            row.kind === 'param' ? (
+              <ParamRow key={row.key} param={row.param} depth={1} onBindParam={onBindParam} />
+            ) : (
+              <MacroGroupRow
+                key={row.key}
+                group={row.group}
+                expanded={row.expanded}
+                onToggle={() => toggleMacroGroupCollapsed(row.group.componentPath)}
+              />
+            ),
+          )}
+        </>
+      );
+    }
+  } else if (categories.size === 0) {
+    body = <div className="empty-msg">no categories selected</div>;
   } else if (rows.length === 0) {
     body = <div className="empty-msg">no matching parameters</div>;
   } else {
@@ -106,22 +235,85 @@ export function ChromatikTree({ chromatikEnabled, paramsCache, onRefresh, onBind
     );
   }
 
+  const total = allParams.length;
+  const shown = matchedCount ?? (root ? root.count : 0);
+  const macroParamCount = macroFilteredGroups.reduce((n, g) => n + g.params.length, 0);
+  const countText =
+    mode === 'macros'
+      ? `${macroParamCount} macro${macroParamCount === 1 ? '' : 's'} · ${macroFilteredGroups.length} modulator${macroFilteredGroups.length === 1 ? '' : 's'}`
+      : `${shown} of ${total} shown`;
+
   return (
     <>
-      <div className="panel-head">
-        <h2>Chromatik Parameters</h2>
-        <input
-          className="filter"
-          placeholder="filter params…"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        />
-        <button className="btn" onClick={onRefresh}>
-          refresh
-        </button>
+      <div className="panel-head panel-head-stack">
+        <div className="chip-row" role="group" aria-label="Parameter view">
+          <button
+            type="button"
+            className={'chip' + (mode === 'macros' ? ' active' : '')}
+            aria-pressed={mode === 'macros'}
+            onClick={() => setMode('macros')}
+          >
+            Macro controls
+          </button>
+          <button
+            type="button"
+            className={'chip' + (mode === 'all' ? ' active' : '')}
+            aria-pressed={mode === 'all'}
+            onClick={() => setMode('all')}
+          >
+            All parameters
+          </button>
+          <span className="chip-count">{countText}</span>
+        </div>
+        {mode === 'all' ? (
+          <div className="chip-row" role="group" aria-label="Parameter categories">
+            {CATEGORY_CHIPS.map(({ category, label }) => (
+              <button
+                key={category}
+                type="button"
+                className={'chip' + (categories.has(category) ? ' active' : '')}
+                aria-pressed={categories.has(category)}
+                onClick={() => toggleCategory(category)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        ) : null}
+        <div className="panel-head-row">
+          <h2>Chromatik Parameters</h2>
+          <input
+            className="filter"
+            placeholder="filter params…"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          />
+          <button className="btn" onClick={onRefresh}>
+            refresh
+          </button>
+        </div>
       </div>
       <div className="panel-body">{body}</div>
     </>
+  );
+}
+
+function MacroGroupRow({
+  group,
+  expanded,
+  onToggle,
+}: {
+  group: MacroGroup;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <div className="tree-row" style={{ paddingLeft: 14 }} onClick={onToggle}>
+      <span className="tree-toggle">{expanded ? '▾' : '▸'}</span>
+      <span className="tree-name">{group.componentLabel}</span>
+      <span className="macro-group-path">{group.componentPath}</span>
+      <span className="tree-count">{group.params.length}</span>
+    </div>
   );
 }
 
@@ -170,7 +362,7 @@ function ParamRow({
       style={{ paddingLeft: 14 + depth * 16 + 12 }}
       onClick={() => onBindParam(param.oscAddress)}
     >
-      <span className="label">{param.label}</span>
+      <span className="label">{param.label || param.oscAddress.slice(param.oscAddress.lastIndexOf('/') + 1)}</span>
       <span className="addr">{param.oscAddress}</span>
     </div>
   );

@@ -47,10 +47,17 @@ export interface Snapshot {
 }
 
 export interface ChromatikParam {
-  label: string;
+  label: string | null;
   oscAddress: string;
+  type: string;
+  path?: string;
   componentPath?: string;
   componentLabel?: string;
+  componentType?: string;
+  units?: string;
+  min?: number;
+  max?: number;
+  normalized?: number;
 }
 
 export interface ChromatikParamsResponse {

@@ -97,6 +97,14 @@ public class OscBridgeExtension extends ControllerExtension {
   private final ChromatikClient chromatikClient = new ChromatikClient();
   private WebServer webServer;
   private long tickCount = 0;
+  // Set once startWebServer() has bound successfully (may differ from the
+  // "HTTP Port" preference — see startWebServer()); null until then, read by
+  // openWebUi().
+  private volatile String webUiUrl;
+  // Set by the daemon thread spawned in openWebUi() when the browser launch
+  // fails; drained and reported (errorln/popup) from tick() on the
+  // control-surface thread, since Bitwig API calls are not safe off it.
+  private volatile String openBrowserError;
 
   private TrackBank trackBank;
   // device-level remotes: [track][device][page][knob]
@@ -184,6 +192,8 @@ public class OscBridgeExtension extends ControllerExtension {
       prefs.getBooleanSetting("Enable Chromatik integration", "Web UI", true);
     this.chromatikEnabled = chromatikEnabledSetting.get();
     chromatikEnabledSetting.addValueObserver(value -> this.chromatikEnabled = value);
+    prefs.getSignalSetting("Open in browser", "Web UI", "Open")
+      .addSignalObserver(this::openWebUi);
 
     this.trackBank = host.createTrackBank(NUM_TRACKS, 0, 0);
     for (int t = 0; t < NUM_TRACKS; t++) {
@@ -355,12 +365,119 @@ public class OscBridgeExtension extends ControllerExtension {
         this.chromatikClient);
       final int boundPort = this.webServer.getPort();
       final String url = "http://127.0.0.1:" + boundPort + "/";
+      this.webUiUrl = url;
       host.showPopupNotification("OSC Bridge web UI → " + url);
       StatusFile.write(
         ProcessHandle.current().pid(), boundPort, url, System.currentTimeMillis());
     } catch (Exception e) {
       host.errorln("OSC Bridge: could not start web server: " + e.getMessage());
     }
+  }
+
+  /**
+   * "Open in browser" button (Preferences > Web UI). Signal observers run on
+   * the control-surface thread, and the actual launch (see
+   * {@link #launchBrowser(String)}) can block for seconds — a ProcessBuilder
+   * wait, or AWT toolkit init, which on Linux can mean spinning up a
+   * GTK/X11 connection and can hang outright with an unreachable DISPLAY.
+   * That thread drives every enabled controller's I/O in Bitwig, so the
+   * whole launch is pushed onto a short-lived daemon thread; this method
+   * itself only reads the cached URL and must never throw. Failures are
+   * stashed in {@link #openBrowserError} and reported from {@link #tick()}
+   * on the control-surface thread, since showPopupNotification()/errorln()
+   * are Bitwig API calls that aren't safe to call from elsewhere.
+   */
+  private void openWebUi() {
+    final String url = this.webUiUrl;
+    if (url == null) {
+      host.showPopupNotification("OSC Bridge web UI is not running");
+      return;
+    }
+    final Thread t = new Thread(() -> {
+      final String error = launchBrowser(url);
+      if (error != null) {
+        this.openBrowserError = error;
+      }
+    }, "osc-bridge-open-browser");
+    t.setDaemon(true);
+    t.start();
+  }
+
+  /**
+   * Shells out to the OS's native "open URL" command first (java.base only —
+   * no AWT dependency, and AWT's actual availability inside the controller
+   * host process isn't verified). Only if that fails — binary missing OR the
+   * launcher itself reports a nonzero exit (e.g. xdg-open with no MIME
+   * handler configured) — do we fall back to java.awt.Desktop, guarded
+   * against Throwable (including NoClassDefFoundError) since Bitwig's
+   * bundled JVM includes java.desktop but whether it initializes here (and
+   * how long that takes) is unknown. Runs entirely on the daemon thread
+   * spawned by {@link #openWebUi()}, so blocking here is safe. Returns null
+   * on success, otherwise a description combining both attempts' failures.
+   */
+  private static String launchBrowser(String url) {
+    final String processError = tryProcessBuilder(url);
+    if (processError == null) {
+      return null;
+    }
+    final String desktopError = tryDesktop(url);
+    if (desktopError == null) {
+      return null;
+    }
+    return processError + "; " + desktopError;
+  }
+
+  private static String tryProcessBuilder(String url) {
+    try {
+      final String os = System.getProperty("os.name", "").toLowerCase();
+      final ProcessBuilder pb;
+      if (os.contains("mac")) {
+        pb = new ProcessBuilder("open", url);
+      } else if (os.contains("win")) {
+        pb = new ProcessBuilder("rundll32", "url.dll,FileProtocolHandler", url);
+      } else {
+        pb = new ProcessBuilder("xdg-open", url);
+      }
+      // Discard the child's stdout/stderr: the default is a PIPE with no
+      // reader, and a chatty browser (xdg-open may exec it directly on some
+      // Linux setups) can fill the 64KB buffer and block once we wait below.
+      pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+      pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+      final Process process = pb.start();
+      // A launcher that's still alive past the timeout is not a failure —
+      // some browsers/wrapper scripts legitimately stay attached to the
+      // child process — so only a completed, nonzero exit counts as one.
+      final boolean finished = process.waitFor(10, TimeUnit.SECONDS);
+      if (!finished) {
+        return null;
+      }
+      final int exit = process.exitValue();
+      return exit == 0 ? null : ("launcher exited with status " + exit);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return "interrupted while waiting for launcher";
+    } catch (Exception e) {
+      return describeFailure(e);
+    }
+  }
+
+  private static String tryDesktop(String url) {
+    try {
+      if (java.awt.Desktop.isDesktopSupported()
+        && java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.BROWSE)) {
+        java.awt.Desktop.getDesktop().browse(java.net.URI.create(url));
+        return null;
+      }
+      return "no way to open a browser on this platform";
+    } catch (Throwable t) {
+      return describeFailure(t);
+    }
+  }
+
+  /** Throwable.getMessage() can be null (e.g. some NoClassDefFoundError); fall back to the class name. */
+  private static String describeFailure(Throwable t) {
+    final String message = t.getMessage();
+    return message != null ? message : t.getClass().getName();
   }
 
   @Override
@@ -387,6 +504,7 @@ public class OscBridgeExtension extends ControllerExtension {
   private void tick() {
     try {
       drainMutationQueue();
+      reportOpenBrowserError();
       pinRemoteControlsPages();
       this.tickCount++;
       if (this.tickCount % 4 == 0) {
@@ -445,6 +563,21 @@ public class OscBridgeExtension extends ControllerExtension {
     while ((job = this.mutationQueue.poll()) != null) {
       job.run();
     }
+  }
+
+  /**
+   * Surfaces a browser-launch failure stashed by the daemon thread spawned in
+   * {@link #openWebUi()} — see {@link #openBrowserError} for why this can't
+   * just call errorln()/showPopupNotification() directly from that thread.
+   */
+  private void reportOpenBrowserError() {
+    final String error = this.openBrowserError;
+    if (error == null) {
+      return;
+    }
+    this.openBrowserError = null;
+    host.errorln("OSC Bridge: could not open web UI: " + error);
+    host.showPopupNotification("OSC Bridge: could not open web UI in browser");
   }
 
   /**

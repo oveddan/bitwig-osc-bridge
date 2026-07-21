@@ -58,12 +58,106 @@ export function mergeChain(node: ParamNode): { names: string[]; target: ParamNod
   return { names, target: cur };
 }
 
+export type ParamCategory = 'knob' | 'trigger' | 'enum' | 'other';
+
+const PARAM_TYPE_CATEGORY: Record<string, ParamCategory> = {
+  // continuous
+  BoundedParameter: 'knob',
+  CompoundParameter: 'knob',
+  NormalizedParameter: 'knob',
+  MutableParameter: 'knob',
+  // trigger-like (includes booleans, which act as on/off triggers)
+  TriggerParameter: 'trigger',
+  QuantizedTriggerParameter: 'trigger',
+  BlinkTrigger: 'trigger',
+  Launch: 'trigger',
+  BooleanParameter: 'trigger',
+  // discrete selection (index into a labelled list)
+  EnumParameter: 'enum',
+  DiscreteParameter: 'enum',
+  CompoundDiscreteParameter: 'enum',
+  ObjectParameter: 'enum',
+  SelectorNormal: 'enum',
+  SelectorPriority: 'enum',
+  IndexSelector: 'enum',
+};
+
+// Unknown/unrecognized param types always fall into 'other' rather than
+// being dropped from the tree.
+export function paramCategory(param: ChromatikParam): ParamCategory {
+  return PARAM_TYPE_CATEGORY[param.type] ?? 'other';
+}
+
 export function paramMatchesFilter(p: ChromatikParam, filter: string): boolean {
   const hay = [p.label, p.oscAddress, p.componentPath, p.componentLabel]
     .filter(Boolean)
     .join(' ')
     .toLowerCase();
   return hay.includes(filter);
+}
+
+// -- Macro controls --------------------------------------------------------
+//
+// LX macro modulators (MacroKnobs / MacroTriggers / MacroSwitches) expose 8
+// slots each at oscAddress .../macro1 .. .../macro8. `componentType` is only
+// present once chromatik-mcp ships it and Chromatik is restarted; until then
+// we fall back to matching the address suffix.
+//
+// IMPORTANT: the address suffix is required in BOTH cases — componentType
+// only NARROWS, it never substitutes for the address check. componentType is
+// per-COMPONENT ("does this param belong to a macro modulator"), while the
+// address suffix is per-PARAMETER ("is this param a macro slot"). Measured
+// against a live payload: the 38 macro modulators on the rig own 1,141 params
+// total, but only 304 of those are actual macro1..8 slots — the remaining
+// 837 are sibling params on the same component (Label, Running, Trigger,
+// Reset, MIDI Source, Device Index, MIDI Filter, MIDI Enabled, MIDI Channel,
+// Min Note, Note Range, Min Velocity, Velocity Range, Label-1..8). If
+// componentType alone gated this, all 837 would flood into the macro list
+// once componentType starts arriving. Do not "simplify" this back to an
+// either/or check.
+const MACRO_COMPONENT_TYPES = new Set(['MacroKnobs', 'MacroTriggers', 'MacroSwitches']);
+const MACRO_ADDRESS_RE = /\/macro\d+$/;
+
+export function isMacroParam(param: ChromatikParam): boolean {
+  if (!MACRO_ADDRESS_RE.test(param.oscAddress)) return false;
+  return param.componentType ? MACRO_COMPONENT_TYPES.has(param.componentType) : true;
+}
+
+function macroSlotIndex(param: ChromatikParam): number {
+  // Defensive only: by construction every param passed here already matched
+  // MACRO_ADDRESS_RE in isMacroParam, so this should never miss. A large
+  // sentinel (rather than 0) means an unexpected miss sorts last instead of
+  // jumping to the front of the group.
+  const m = param.oscAddress.match(/\/macro(\d+)$/);
+  return m ? parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
+}
+
+export interface MacroGroup {
+  componentPath: string;
+  componentLabel: string;
+  params: ChromatikParam[];
+}
+
+// Group macro params by their owning modulator (componentPath), once per
+// fetch. Params within a group are sorted macro1..macro8.
+export function buildMacroGroups(params: ChromatikParam[]): MacroGroup[] {
+  const groups = new Map<string, MacroGroup>();
+  for (const p of params) {
+    if (!isMacroParam(p)) continue;
+    const key = p.componentPath || '';
+    let group = groups.get(key);
+    if (!group) {
+      group = { componentPath: key, componentLabel: p.componentLabel || key || '(unlabeled)', params: [] };
+      groups.set(key, group);
+    }
+    group.params.push(p);
+  }
+  const out = Array.from(groups.values());
+  for (const g of out) {
+    g.params.sort((a, b) => macroSlotIndex(a) - macroSlotIndex(b));
+  }
+  out.sort((a, b) => a.componentLabel.localeCompare(b.componentLabel) || a.componentPath.localeCompare(b.componentPath));
+  return out;
 }
 
 export interface FilterMatches {
