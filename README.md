@@ -13,7 +13,9 @@ Grid LFO wobbling a remote knob reaches Chromatik, not just the knob's set posit
 ## How it works
 
 - The extension observes a fixed bank tree: **32 tracks × 8 devices × 8 remote
-  knobs** per device (first/selected remote page).
+  knobs** per device (first/selected remote page), plus each track's own
+  **8-knob remote-controls page** (the track's root remotes, not scoped to a
+  device).
 - **Inventory**: the "Print remotes" button (controller preferences) dumps every
   existing remote to the controller console with its coordinate:
   `t3.d1.k2  <track> <device> <knob name>`.
@@ -21,10 +23,12 @@ Grid LFO wobbling a remote knob reaches Chromatik, not just the knob's set posit
   (saved in the Bitwig project). Slot syntax:
 
   ```
+  t3.k1    /lx/output/brightness
   t3.d1.k2 /lx/modulation/Globals/macro2
   ```
 
-  (1-based track.device.knob coordinate, then a full OSC address. Values are sent
+  (1-based track[.device].knob coordinate, then a full OSC address — `t.k` binds
+  a track-level remote, `t.d.k` binds a device-level remote. Values are sent
   as normalized 0–1 floats — what LX's OSC handler expects for ranged parameters.)
 - **Stats**: the "Print OSC stats" button logs per-binding update counts and
   rate (updates/sec) since the last dump — use it to measure the host's observer

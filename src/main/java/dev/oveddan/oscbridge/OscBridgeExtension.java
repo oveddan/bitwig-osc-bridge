@@ -41,8 +41,9 @@ public class OscBridgeExtension extends ControllerExtension {
   private static final int NUM_KNOBS = 8;
   private static final int NUM_SLOTS = 16;
 
+  // t3.k1 = track-level remote; t3.d2.k1 = device-level remote
   private static final Pattern SLOT =
-    Pattern.compile("^t(\\d+)\\.d(\\d+)\\.k(\\d+)\\s+(/\\S+)$");
+    Pattern.compile("^t(\\d+)(?:\\.d(\\d+))?\\.k(\\d+)\\s+(/\\S+)$");
 
   private ControllerHost host;
   private OscModule oscModule;
@@ -58,6 +59,12 @@ public class OscBridgeExtension extends ControllerExtension {
   private final double[][][] lastValues = new double[NUM_TRACKS][NUM_DEVICES][NUM_KNOBS];
   private final String[] slotTexts = new String[NUM_SLOTS];
   private final String[][] deviceNames = new String[NUM_TRACKS][NUM_DEVICES];
+
+  // track-level remote pages (t3.k1), separate from per-device pages
+  private final RemoteControl[][] trackKnobs = new RemoteControl[NUM_TRACKS][NUM_KNOBS];
+  private final String[][] trackBindings = new String[NUM_TRACKS][NUM_KNOBS];
+  private final double[][] trackLastValues = new double[NUM_TRACKS][NUM_KNOBS];
+  private final long[][] trackCounts = new long[NUM_TRACKS][NUM_KNOBS];
 
   // update-rate measurement, dumped by the "Print OSC stats" button
   private final long[][][] updateCounts = new long[NUM_TRACKS][NUM_DEVICES][NUM_KNOBS];
@@ -103,6 +110,23 @@ public class OscBridgeExtension extends ControllerExtension {
       final Track track = this.trackBank.getItemAt(t);
       track.exists().markInterested();
       track.name().markInterested();
+      final CursorRemoteControlsPage trackPage =
+        track.createCursorRemoteControlsPage(NUM_KNOBS);
+      for (int k = 0; k < NUM_KNOBS; k++) {
+        final int ti = t, ki = k;
+        final RemoteControl knob = trackPage.getParameter(k);
+        this.trackKnobs[t][k] = knob;
+        knob.exists().markInterested();
+        knob.name().markInterested();
+        knob.modulatedValue().addValueObserver(value -> {
+          this.trackLastValues[ti][ki] = value;
+          final String path = this.trackBindings[ti][ki];
+          if (path != null) {
+            this.trackCounts[ti][ki]++;
+            send(path, (float) value);
+          }
+        });
+      }
       final DeviceBank deviceBank = track.createDeviceBank(NUM_DEVICES);
       for (int d = 0; d < NUM_DEVICES; d++) {
         final int tn = t, dn = d;
@@ -156,6 +180,7 @@ public class OscBridgeExtension extends ControllerExtension {
 
   private void rebuildBindings() {
     for (int t = 0; t < NUM_TRACKS; t++) {
+      java.util.Arrays.fill(this.trackBindings[t], null);
       for (int d = 0; d < NUM_DEVICES; d++) {
         java.util.Arrays.fill(this.bindings[t][d], null);
       }
@@ -166,20 +191,30 @@ public class OscBridgeExtension extends ControllerExtension {
       }
       final Matcher m = SLOT.matcher(text.trim());
       if (!m.matches()) {
-        host.errorln("OSC Bridge: bad mapping (want: t1.d1.k1 /osc/path): " + text);
+        host.errorln("OSC Bridge: bad mapping (want: t1.k1 /osc/path or t1.d1.k1 /osc/path): " + text);
         continue;
       }
       final int t = Integer.parseInt(m.group(1)) - 1;
-      final int d = Integer.parseInt(m.group(2)) - 1;
       final int k = Integer.parseInt(m.group(3)) - 1;
-      if (t < 0 || t >= NUM_TRACKS || d < 0 || d >= NUM_DEVICES || k < 0 || k >= NUM_KNOBS) {
+      final String path = m.group(4);
+      if (t < 0 || t >= NUM_TRACKS || k < 0 || k >= NUM_KNOBS) {
         host.errorln("OSC Bridge: mapping out of range (max t" + NUM_TRACKS
-          + ".d" + NUM_DEVICES + ".k" + NUM_KNOBS + "): " + text);
+          + ".k" + NUM_KNOBS + "): " + text);
         continue;
       }
-      this.bindings[t][d][k] = m.group(4);
-      // push current value so Chromatik syncs on bind
-      send(m.group(4), (float) this.lastValues[t][d][k]);
+      if (m.group(2) == null) {
+        this.trackBindings[t][k] = path;
+        // push current value so the receiver syncs on bind
+        send(path, (float) this.trackLastValues[t][k]);
+      } else {
+        final int d = Integer.parseInt(m.group(2)) - 1;
+        if (d < 0 || d >= NUM_DEVICES) {
+          host.errorln("OSC Bridge: device out of range (max d" + NUM_DEVICES + "): " + text);
+          continue;
+        }
+        this.bindings[t][d][k] = path;
+        send(path, (float) this.lastValues[t][d][k]);
+      }
     }
   }
 
@@ -190,6 +225,18 @@ public class OscBridgeExtension extends ControllerExtension {
       final Track track = this.trackBank.getItemAt(t);
       if (!track.exists().get()) {
         continue;
+      }
+      for (int k = 0; k < NUM_KNOBS; k++) {
+        final RemoteControl knob = this.trackKnobs[t][k];
+        if (!knob.exists().get()) {
+          continue;
+        }
+        final String bound = this.trackBindings[t][k];
+        out.append(String.format("t%d.k%d     %-20s %-20s %-16s %s%n",
+          t + 1, k + 1,
+          trunc(track.name().get()), "(track)", trunc(knob.name().get()),
+          bound == null ? "" : "-> " + bound));
+        shown++;
       }
       for (int d = 0; d < NUM_DEVICES; d++) {
         for (int k = 0; k < NUM_KNOBS; k++) {
@@ -235,6 +282,15 @@ public class OscBridgeExtension extends ControllerExtension {
     final StringBuilder out =
       new StringBuilder("=== OSC Bridge send stats (" + (elapsed / 1000.0) + "s window) ===\n");
     for (int t = 0; t < NUM_TRACKS; t++) {
+      for (int k = 0; k < NUM_KNOBS; k++) {
+        final long count = this.trackCounts[t][k];
+        if (count > 0) {
+          out.append(String.format("t%d.k%d     %d updates, %.1f/sec -> %s%n",
+            t + 1, k + 1, count, count * 1000.0 / elapsed,
+            this.trackBindings[t][k]));
+          this.trackCounts[t][k] = 0;
+        }
+      }
       for (int d = 0; d < NUM_DEVICES; d++) {
         for (int k = 0; k < NUM_KNOBS; k++) {
           final long count = this.updateCounts[t][d][k];
