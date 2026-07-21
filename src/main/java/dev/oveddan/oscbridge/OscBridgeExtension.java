@@ -1,5 +1,12 @@
 package dev.oveddan.oscbridge;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -13,10 +20,16 @@ import com.bitwig.extension.controller.api.DeviceBank;
 import com.bitwig.extension.controller.api.DocumentState;
 import com.bitwig.extension.controller.api.Preferences;
 import com.bitwig.extension.controller.api.RemoteControl;
+import com.bitwig.extension.controller.api.SettableBooleanValue;
 import com.bitwig.extension.controller.api.SettableRangedValue;
 import com.bitwig.extension.controller.api.SettableStringValue;
 import com.bitwig.extension.controller.api.Track;
 import com.bitwig.extension.controller.api.TrackBank;
+
+import dev.oveddan.oscbridge.web.ChromatikClient;
+import dev.oveddan.oscbridge.web.Snapshot;
+import dev.oveddan.oscbridge.web.StatusFile;
+import dev.oveddan.oscbridge.web.WebServer;
 
 /**
  * Streams Bitwig remote-control values to OSC (by default Chromatik/LX on
@@ -45,12 +58,25 @@ public class OscBridgeExtension extends ControllerExtension {
   private static final Pattern SLOT =
     Pattern.compile("^t(\\d+)(?:\\.d(\\d+))?\\.k(\\d+)\\s+(/\\S+)$");
 
+  private static final int DEFAULT_HTTP_PORT = 3131;
+
   private ControllerHost host;
   private OscModule oscModule;
   private OscConnection osc;
 
   private String targetHost = "127.0.0.1";
   private int targetPort = 3030;
+  private SettableStringValue hostSetting;
+  private SettableRangedValue portSetting;
+
+  private volatile boolean chromatikEnabled = true;
+  private volatile long totalSends = 0;
+  private volatile Snapshot snapshot;
+
+  private final ConcurrentLinkedQueue<Runnable> mutationQueue = new ConcurrentLinkedQueue<>();
+  private final ChromatikClient chromatikClient = new ChromatikClient();
+  private WebServer webServer;
+  private long tickCount = 0;
 
   private TrackBank trackBank;
   private final RemoteControl[][][] knobs =
@@ -89,18 +115,16 @@ public class OscBridgeExtension extends ControllerExtension {
     // value, since those callbacks are dispatched after init() returns. So we
     // read the saved/default host+port directly and connect once, here.
     final Preferences prefs = host.getPreferences();
-    final SettableStringValue hostSetting =
-      prefs.getStringSetting("Host", "OSC Target", 40, targetHost);
-    final SettableRangedValue portSetting =
-      prefs.getNumberSetting("Port", "OSC Target", 1, 65535, 1, "", targetPort);
-    this.targetHost = hostSetting.get().trim();
-    this.targetPort = (int) portSetting.getRaw();
+    this.hostSetting = prefs.getStringSetting("Host", "OSC Target", 40, targetHost);
+    this.portSetting = prefs.getNumberSetting("Port", "OSC Target", 1, 65535, 1, "", targetPort);
+    this.targetHost = this.hostSetting.get().trim();
+    this.targetPort = (int) this.portSetting.getRaw();
 
-    hostSetting.addValueObserver(value -> {
+    this.hostSetting.addValueObserver(value -> {
       this.targetHost = value.trim();
       notifyRestartNeeded();
     });
-    portSetting.addRawValueObserver(value -> {
+    this.portSetting.addRawValueObserver(value -> {
       this.targetPort = (int) value;
       notifyRestartNeeded();
     });
@@ -108,6 +132,17 @@ public class OscBridgeExtension extends ControllerExtension {
       .addSignalObserver(this::printInventory);
     prefs.getSignalSetting("Stats", "Remotes", "Print OSC stats")
       .addSignalObserver(this::printStats);
+
+    // Web UI preferences. HTTP port is read synchronously here (same reasoning
+    // as the OSC target above: the web server must be started once, from
+    // init(), before any observer callbacks are dispatched).
+    final SettableRangedValue httpPortSetting =
+      prefs.getNumberSetting("HTTP Port", "Web UI", 1, 65535, 1, "", DEFAULT_HTTP_PORT);
+    final int httpPortPref = (int) httpPortSetting.getRaw();
+    final SettableBooleanValue chromatikEnabledSetting =
+      prefs.getBooleanSetting("Enable Chromatik integration", "Web UI", true);
+    this.chromatikEnabled = chromatikEnabledSetting.get();
+    chromatikEnabledSetting.addValueObserver(value -> this.chromatikEnabled = value);
 
     this.trackBank = host.createTrackBank(NUM_TRACKS, 0, 0);
     for (int t = 0; t < NUM_TRACKS; t++) {
@@ -176,11 +211,43 @@ public class OscBridgeExtension extends ControllerExtension {
     // Watch ~/.bitwig-osc-bridge/mappings.txt so external tooling can create
     // bindings without the Studio I/O panel. Record the current state without
     // applying it — a pre-existing file must not clobber the per-project slots
-    // just loaded from the Bitwig project — then poll for changes.
+    // just loaded from the Bitwig project — then poll for changes as part of
+    // the tick() loop below.
     this.mappingsPath = java.nio.file.Paths.get(
       System.getProperty("user.home"), ".bitwig-osc-bridge", "mappings.txt");
     this.mappingsLastModified = mappingsFileLastModified();
-    host.scheduleTask(this::watchMappingsFile, 1000);
+
+    buildSnapshot();
+    startWebServer(httpPortPref);
+    // startWebServer() sets this.webServer, which buildSnapshot() reads for
+    // httpPort — rebuild once more so the first published snapshot doesn't
+    // report httpPort=-1 for the ~250ms until the next tick().
+    buildSnapshot();
+
+    host.scheduleTask(this::tick, 250);
+  }
+
+  private void startWebServer(int preferredPort) {
+    try {
+      this.webServer = new WebServer(
+        preferredPort,
+        () -> this.snapshot,
+        this::submitMutation,
+        this::setSlotText,
+        this::setAllSlotTexts,
+        this::bindSlot,
+        this::setOscTargetPref,
+        SLOT,
+        NUM_SLOTS,
+        this.chromatikClient);
+      final int boundPort = this.webServer.getPort();
+      final String url = "http://127.0.0.1:" + boundPort + "/";
+      host.showPopupNotification("OSC Bridge web UI → " + url);
+      StatusFile.write(
+        ProcessHandle.current().pid(), boundPort, url, System.currentTimeMillis());
+    } catch (Exception e) {
+      host.errorln("OSC Bridge: could not start web server: " + e.getMessage());
+    }
   }
 
   @Override
@@ -189,8 +256,186 @@ public class OscBridgeExtension extends ControllerExtension {
 
   @Override
   public void exit() {
+    if (this.webServer != null) {
+      this.webServer.stop();
+      this.webServer = null;
+    }
+    StatusFile.delete();
     this.osc = null;
     host.showPopupNotification("OSC Bridge stopped");
+  }
+
+  /**
+   * Recurring poll (rescheduled every 250ms) — must never die or stop
+   * rescheduling. Drains queued web-UI mutations (control-surface-thread-only
+   * API calls), checks mappings.txt at its original ~1s cadence, then rebuilds
+   * the volatile snapshot the web server reads from.
+   */
+  private void tick() {
+    try {
+      drainMutationQueue();
+      this.tickCount++;
+      if (this.tickCount % 4 == 0) {
+        watchMappingsFile();
+      }
+      buildSnapshot();
+    } catch (Exception e) {
+      host.errorln("OSC Bridge: tick failed: " + e.getMessage());
+    } finally {
+      host.scheduleTask(this::tick, 250);
+    }
+  }
+
+  private void drainMutationQueue() {
+    Runnable job;
+    while ((job = this.mutationQueue.poll()) != null) {
+      job.run();
+    }
+  }
+
+  /**
+   * Runs {@code job} on the control-surface thread (via the mutation queue
+   * drained in {@link #tick()}) and blocks the calling (HTTP handler) thread
+   * for up to a few seconds for the result. Mirrors the pattern already
+   * proven by {@link #applyMappingsFile()}, which calls
+   * {@code SettableStringValue.set()} from a {@code scheduleTask} callback.
+   *
+   * <p>Note on timeout semantics: if the wait times out, the job has already
+   * been enqueued and is <em>not</em> cancelled — it still sits in
+   * {@link #mutationQueue} and will run on the control-surface thread as soon
+   * as it resumes draining the queue (e.g. once the controller is re-enabled).
+   * This method is at-least-once, not at-most-once: a caller that receives a
+   * {@link WebServer.MutationTimeoutException} (surfaced to HTTP callers as a
+   * 504) should read that as "not confirmed", not "not applied" — the
+   * mutation may still take effect later.
+   */
+  private <T> T submitMutation(java.util.function.Supplier<T> job) {
+    final CompletableFuture<T> future = new CompletableFuture<>();
+    this.mutationQueue.add(() -> {
+      try {
+        future.complete(job.get());
+      } catch (Exception e) {
+        future.completeExceptionally(e);
+      }
+    });
+    try {
+      return future.get(3, TimeUnit.SECONDS);
+    } catch (TimeoutException e) {
+      throw new WebServer.MutationTimeoutException("mutation timed out waiting for controller thread", e);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new WebServer.MutationTimeoutException("interrupted waiting for controller thread", e);
+    } catch (ExecutionException e) {
+      throw new RuntimeException(e.getCause() != null ? e.getCause() : e);
+    }
+  }
+
+  // ---------------------------------------------------- web UI mutations
+  // (control-surface-thread only: called via submitMutation jobs)
+
+  private void setSlotText(int index0based, String text) {
+    this.slotSettings[index0based].set(text);
+  }
+
+  private void setAllSlotTexts(String[] texts) {
+    for (int i = 0; i < NUM_SLOTS && i < texts.length; i++) {
+      this.slotSettings[i].set(texts[i]);
+    }
+  }
+
+  /**
+   * Finds the slot already bound to {@code coord} (and replaces its OSC
+   * address), else the first empty slot, else reports slots_full (-1).
+   * Coordinate comparison reuses the SLOT regex (rather than a second,
+   * coord-only pattern) by re-parsing each candidate "coord address" line.
+   */
+  private int bindSlot(String coord, String oscAddress) {
+    final String text = coord.trim() + " " + oscAddress.trim();
+    final Matcher requested = SLOT.matcher(text);
+    if (!requested.matches()) {
+      return -1;
+    }
+    final String requestedCoord = canonicalCoord(requested);
+    for (int i = 0; i < NUM_SLOTS; i++) {
+      final String existingText = this.slotTexts[i];
+      if (existingText == null || existingText.isBlank()) {
+        continue;
+      }
+      final Matcher existing = SLOT.matcher(existingText.trim());
+      if (existing.matches() && requestedCoord.equals(canonicalCoord(existing))) {
+        this.slotSettings[i].set(text);
+        return i + 1;
+      }
+    }
+    for (int i = 0; i < NUM_SLOTS; i++) {
+      final String existingText = this.slotTexts[i];
+      if (existingText == null || existingText.isBlank()) {
+        this.slotSettings[i].set(text);
+        return i + 1;
+      }
+    }
+    return -1;
+  }
+
+  private static String canonicalCoord(Matcher slotMatch) {
+    final String t = slotMatch.group(1);
+    final String d = slotMatch.group(2);
+    final String k = slotMatch.group(3);
+    return d == null ? ("t" + t + ".k" + k) : ("t" + t + ".d" + d + ".k" + k);
+  }
+
+  private void setOscTargetPref(String newHost, int newPort) {
+    this.hostSetting.set(newHost);
+    this.portSetting.setRaw(newPort);
+  }
+
+  /** Traversal mirrors {@link #printInventory()}; rebuilds the volatile read-model. */
+  private void buildSnapshot() {
+    final List<Snapshot.Remote> remotes = new ArrayList<>();
+    for (int t = 0; t < NUM_TRACKS; t++) {
+      final Track track = this.trackBank.getItemAt(t);
+      if (!track.exists().get()) {
+        continue;
+      }
+      final String trackName = track.name().get();
+      for (int k = 0; k < NUM_KNOBS; k++) {
+        final RemoteControl knob = this.trackKnobs[t][k];
+        if (!knob.exists().get()) {
+          continue;
+        }
+        remotes.add(new Snapshot.Remote(
+          "t" + (t + 1) + ".k" + (k + 1),
+          trackName,
+          null,
+          knob.name().get(),
+          this.trackBindings[t][k]));
+      }
+      for (int d = 0; d < NUM_DEVICES; d++) {
+        for (int k = 0; k < NUM_KNOBS; k++) {
+          final RemoteControl knob = this.knobs[t][d][k];
+          if (!knob.exists().get()) {
+            continue;
+          }
+          remotes.add(new Snapshot.Remote(
+            "t" + (t + 1) + ".d" + (d + 1) + ".k" + (k + 1),
+            trackName,
+            this.deviceNames[t][d] == null ? "?" : this.deviceNames[t][d],
+            knob.name().get(),
+            this.bindings[t][d][k]));
+        }
+      }
+    }
+
+    final List<String> slots = new ArrayList<>(NUM_SLOTS);
+    for (int i = 0; i < NUM_SLOTS; i++) {
+      slots.add(this.slotTexts[i] == null ? "" : this.slotTexts[i]);
+    }
+
+    final Snapshot.OscTarget oscTarget =
+      new Snapshot.OscTarget(this.targetHost, this.targetPort, this.totalSends);
+
+    final int httpPort = this.webServer == null ? -1 : this.webServer.getPort();
+    this.snapshot = new Snapshot(remotes, slots, oscTarget, this.chromatikEnabled, httpPort);
   }
 
   private void rebuildBindings() {
@@ -238,7 +483,7 @@ public class OscBridgeExtension extends ControllerExtension {
     return f.exists() ? f.lastModified() : 0L;
   }
 
-  /** Recurring poll (rescheduled every 1000ms) — must never die or stop rescheduling. */
+  /** Checked every 4th {@link #tick()} (~1000ms cadence), preserved from the original design. */
   private void watchMappingsFile() {
     try {
       final long modified = mappingsFileLastModified();
@@ -250,8 +495,6 @@ public class OscBridgeExtension extends ControllerExtension {
       }
     } catch (Exception e) {
       host.errorln("OSC Bridge: mappings watch failed: " + e.getMessage());
-    } finally {
-      host.scheduleTask(this::watchMappingsFile, 1000);
     }
   }
 
@@ -421,6 +664,7 @@ public class OscBridgeExtension extends ControllerExtension {
     }
     try {
       connection.sendMessage(address, args);
+      this.totalSends++;
     } catch (Exception e) {
       host.errorln("OSC Bridge: send failed (" + address + "): " + e.getMessage());
     }

@@ -50,6 +50,30 @@ mvn package             # produces target/OscBridge.bwextension
 mvn package -Pinstall   # also copies it to ~/Documents/Bitwig Studio/Extensions/ (macOS)
 ```
 
+`mvn package` also builds the web UI (see below) via `exec-maven-plugin`, so no
+manual `npm` step is needed — just `node`/`npm` on the `PATH` Maven runs with.
+
+## Web UI development
+
+The embedded HTTP server's web page (remotes ↔ Chromatik params binding UI) lives
+in [`web-ui/`](web-ui) as a Vite + React + TypeScript app, not hand-written HTML.
+
+```sh
+cd web-ui
+npm install
+npm run dev   # http://localhost:5173, proxies /api to the running extension on :3131
+```
+
+Run the extension in Bitwig first so `/api/*` has something to talk to — `npm run
+dev` gives hot reload against the live extension, no rebuild/reinstall loop needed
+while iterating on the UI.
+
+`mvn package` runs `npm ci && npm run build` in `web-ui/` during the
+`generate-resources` phase and writes the build output straight into
+`src/main/resources/web/` (gitignored — it's generated, not source), which then
+gets packaged into the `.bwextension` jar as before. There's nothing to run by
+hand for a normal build.
+
 ## Setup
 
 **Bitwig**: Settings → Controllers → Add Controller → vendor **lx-mcp**, model
