@@ -1,24 +1,34 @@
 # Bitwig OSC Bridge
 
-A Bitwig Studio controller extension that streams DAW state to an OSC target over UDP.
-The transport core is generic OSC; the v1 conventions are shaped for
-[Chromatik / LX](https://chromatik.co) so it works with zero mapping configuration:
+A Bitwig Studio controller extension that streams the project's **remote controls**
+to OSC over UDP — built for [Chromatik / LX](https://chromatik.co) (default target
+`127.0.0.1:3030`), but any OSC receiver works.
 
-- **Tempo sync** — Bitwig's BPM is sent as `/lx/tempo/setBPM`, and while the transport
-  plays, each beat is sent as `/lx/tempo/beat <absolute 1-indexed beat>`. With
-  Chromatik's Tempo clock source set to **OSC**, Chromatik locks to Bitwig's clock.
-- **Remote controls → any parameter** — the selected device's remote-controls page
-  (8 knobs) routes knob-by-knob to full OSC parameter paths you set per-project in
-  Bitwig's **Studio I/O panel** ("OSC Knob Targets", saved in the Bitwig project).
-  There is no fixed base path: a knob can drive a macro on any modulator at any
-  level (`/lx/modulation/Globals/macro1`, a knob inside a channel or pattern), a
-  channel fader (`/lx/mixer/channel/5/fader`), or any other OSC-addressable
-  parameter. Values are sent as normalized 0–1 floats. When a target is a macro
-  (`…/macroN`), the Bitwig knob's name is also mirrored onto the modulator's
-  matching `…/labelN`.
+The core idea: anything in Bitwig that can reach a device's remote-controls page —
+automation lanes, modulators, envelope/audio followers, **Grid values/signals added
+to remotes** — can be bound to an OSC address and streamed. Bound knobs send their
+`modulatedValue()` (modulation included, pushed by the host at control rate), so a
+Grid LFO wobbling a remote knob reaches Chromatik, not just the knob's set position.
 
-No MIDI ports, no hardware — it appears in Bitwig as a controller with only a
-preferences panel.
+## How it works
+
+- The extension observes a fixed bank tree: **32 tracks × 8 devices × 8 remote
+  knobs** per device (first/selected remote page).
+- **Inventory**: the "Print remotes" button (controller preferences) dumps every
+  existing remote to the controller console with its coordinate:
+  `t3.d1.k2  <track> <device> <knob name>`.
+- **Binding**: 16 per-project mapping slots in the **Studio I/O panel**
+  (saved in the Bitwig project). Slot syntax:
+
+  ```
+  t3.d1.k2 /lx/modulation/Globals/macro2
+  ```
+
+  (1-based track.device.knob coordinate, then a full OSC address. Values are sent
+  as normalized 0–1 floats — what LX's OSC handler expects for ranged parameters.)
+- **Stats**: the "Print OSC stats" button logs per-binding update counts and
+  rate (updates/sec) since the last dump — use it to measure the host's observer
+  push rate against a fast modulator before relying on it for tight sync.
 
 ## Build
 
@@ -33,31 +43,27 @@ mvn package -Pinstall   # also copies it to ~/Documents/Bitwig Studio/Extensions
 ## Setup
 
 **Bitwig**: Settings → Controllers → Add Controller → vendor **lx-mcp**, model
-**OSC Bridge** (no auto-detect — add it manually). Preferences hold the OSC
-target host/port (default `127.0.0.1:3030`, Chromatik's default OSC receive port)
-and toggles for the tempo and remote-control streams. Knob routing lives in the
-**Studio I/O panel** (per-project): paste each knob's target OSC path there.
+**OSC Bridge** (no auto-detect — add it manually). Preferences hold the OSC target
+host/port, a Reconnect button, and the Print remotes / Print OSC stats buttons.
+Mapping slots live in the **Studio I/O panel** (window footer, opposite-arrows
+icon), under the OSC Bridge controller entry.
 
-**Chromatik**:
-
-1. Enable OSC input (RX) on port 3030.
-2. To slave the clock: set Tempo → clock source to **OSC**.
-3. Find a target's OSC path (e.g. a Macro Knobs modulator's `…/macro1`) and paste
-   it into the matching "Knob N" field in Bitwig's Studio I/O panel. Modulator
-   addresses use their label, e.g. a MacroKnobs modulator named "Globals" is
-   `/lx/modulation/Globals/macro1..8`.
+**Chromatik**: enable OSC input (RX) on port 3030. Find the target parameter's
+canonical path (e.g. a MacroKnobs modulator labeled "Globals" is
+`/lx/modulation/Globals/macro1..8`) and put it in a mapping slot.
 
 ## Design notes / roadmap
 
-The mapping intelligence deliberately lives elsewhere: this extension streams a
-stable, convention-shaped address space, and richer routing is done on the LX side
-(modulation mapping, or an AI session driving [lx-mcp](https://github.com/oveddan/lx-mcp)).
-Planned next steps:
-
-- Embedded MCP server (same pattern as lx-mcp, with `~/.bitwig-mcp/status.json`
-  discovery) so an AI session can enumerate Bitwig state and edit a mapping table.
-- Arbitrary mapping table (source → OSC address template), persisted per-project
-  via `DocumentState`, hand-editable offline.
-- Local web UI served by the same embedded server for no-AI mapping edits.
-- Generic profiles beyond Chromatik (the OSC core has no LX dependency; only the
-  default address conventions do).
+- Bank sizes are fixed at init; projects larger than 32×8 devices are silently
+  outside the observed window (the inventory footer says so). Bump the constants
+  if needed.
+- Coordinate-based slots are the deliberately-minimal binding UI. The planned
+  next step is an embedded HTTP server in the extension (mirroring
+  [chromatik-mcp](https://github.com/oveddan/chromatik-mcp)'s in-process MCP
+  pattern, with `~/.bitwig-mcp/status.json` discovery): a local web page that
+  lists remotes on one side and Chromatik's parameters on the other for
+  click-to-bind, and MCP tools so an AI session spanning both servers can create
+  bindings conversationally.
+- Prior art in this repo's history: a tempo/beat-sync stream to `/lx/tempo`
+  (dropped as out of scope) and a selected-device knob page (superseded by
+  whole-project enumeration).

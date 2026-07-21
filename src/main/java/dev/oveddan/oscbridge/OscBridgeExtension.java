@@ -8,29 +8,40 @@ import com.bitwig.extension.api.opensoundcontrol.OscModule;
 import com.bitwig.extension.controller.ControllerExtension;
 import com.bitwig.extension.controller.api.ControllerHost;
 import com.bitwig.extension.controller.api.CursorRemoteControlsPage;
-import com.bitwig.extension.controller.api.CursorTrack;
+import com.bitwig.extension.controller.api.Device;
+import com.bitwig.extension.controller.api.DeviceBank;
 import com.bitwig.extension.controller.api.DocumentState;
 import com.bitwig.extension.controller.api.Preferences;
 import com.bitwig.extension.controller.api.RemoteControl;
-import com.bitwig.extension.controller.api.SettableBooleanValue;
-import com.bitwig.extension.controller.api.SettableRangedValue;
 import com.bitwig.extension.controller.api.SettableStringValue;
-import com.bitwig.extension.controller.api.Transport;
+import com.bitwig.extension.controller.api.Track;
+import com.bitwig.extension.controller.api.TrackBank;
 
 /**
- * Streams Bitwig transport + remote controls to an OSC target (by default
- * Chromatik/LX on localhost:3030).
+ * Streams Bitwig remote-control values to OSC (by default Chromatik/LX on
+ * localhost:3030).
  *
- * Tempo/beat go to LX's fixed /lx/tempo addresses. Each of the 8 remote-control
- * knobs routes to a full OSC parameter path configured per-project in the
- * Studio I/O panel (DocumentState) — a knob can drive a macro on any modulator
- * (global, channel, or pattern level), a channel fader, or any other
- * OSC-addressable parameter. No fixed base path is assumed.
+ * The project's remotes are enumerated through a fixed-size bank tree
+ * (tracks x devices x 8 remote knobs). Any remote — including Grid values
+ * added to a device's remote page — can be bound to a full OSC address via
+ * per-project mapping slots in the Studio I/O panel. Bound knobs stream their
+ * modulated value (modulation included, host control-rate push), so grid
+ * LFOs/followers reach Chromatik, not just the knob's set position.
+ *
+ * Slot syntax: t<track>.d<device>.k<knob> <osc path>   (1-based indices)
+ * e.g.  t3.d1.k2 /lx/modulation/Globals/macro2
+ * Use the "Print remotes" button (controller preferences) to dump the
+ * coordinate inventory to the controller console.
  */
 public class OscBridgeExtension extends ControllerExtension {
 
-  private static final int NUM_REMOTE_CONTROLS = 8;
-  private static final Pattern MACRO_TARGET = Pattern.compile("^(.*)/macro(\\d+)$");
+  private static final int NUM_TRACKS = 32;
+  private static final int NUM_DEVICES = 8;
+  private static final int NUM_KNOBS = 8;
+  private static final int NUM_SLOTS = 16;
+
+  private static final Pattern SLOT =
+    Pattern.compile("^t(\\d+)\\.d(\\d+)\\.k(\\d+)\\s+(/\\S+)$");
 
   private ControllerHost host;
   private OscModule oscModule;
@@ -38,17 +49,18 @@ public class OscBridgeExtension extends ControllerExtension {
 
   private String targetHost = "127.0.0.1";
   private int targetPort = 3030;
-  private boolean sendTempo = true;
-  private boolean sendRemotes = true;
 
-  private boolean playing = false;
-  private int lastBeat = -1;
-  private double bpm = -1;
+  private TrackBank trackBank;
+  private final RemoteControl[][][] knobs =
+    new RemoteControl[NUM_TRACKS][NUM_DEVICES][NUM_KNOBS];
+  private final String[][][] bindings = new String[NUM_TRACKS][NUM_DEVICES][NUM_KNOBS];
+  private final double[][][] lastValues = new double[NUM_TRACKS][NUM_DEVICES][NUM_KNOBS];
+  private final String[] slotTexts = new String[NUM_SLOTS];
+  private final String[][] deviceNames = new String[NUM_TRACKS][NUM_DEVICES];
 
-  private final String[] knobTargets = new String[NUM_REMOTE_CONTROLS];
-  private final double[] knobValues = new double[NUM_REMOTE_CONTROLS];
-  private final boolean[] knobHasValue = new boolean[NUM_REMOTE_CONTROLS];
-  private final String[] knobNames = new String[NUM_REMOTE_CONTROLS];
+  // update-rate measurement, dumped by the "Print OSC stats" button
+  private final long[][][] updateCounts = new long[NUM_TRACKS][NUM_DEVICES][NUM_KNOBS];
+  private long statsSinceMs = 0;
 
   protected OscBridgeExtension(OscBridgeExtensionDefinition definition, ControllerHost host) {
     super(definition, host);
@@ -58,92 +70,67 @@ public class OscBridgeExtension extends ControllerExtension {
   public void init() {
     this.host = getHost();
     this.oscModule = host.getOscModule();
+    this.statsSinceMs = System.currentTimeMillis();
 
     final Preferences prefs = host.getPreferences();
-
     final SettableStringValue hostSetting =
       prefs.getStringSetting("Host", "OSC Target", 40, targetHost);
-    final SettableRangedValue portSetting =
-      prefs.getNumberSetting("Port", "OSC Target", 1, 65535, 1, "", targetPort);
-    final SettableBooleanValue tempoSetting =
-      prefs.getBooleanSetting("Send tempo + beat", "Streams", true);
-    final SettableBooleanValue remotesSetting =
-      prefs.getBooleanSetting("Send remote controls", "Streams", true);
-
     hostSetting.addValueObserver(value -> {
       this.targetHost = value.trim();
       reconnect();
     });
-    portSetting.addRawValueObserver(value -> {
-      this.targetPort = (int) value;
-      reconnect();
-    });
-    tempoSetting.addValueObserver(value -> this.sendTempo = value);
-    remotesSetting.addValueObserver(value -> this.sendRemotes = value);
+    prefs.getNumberSetting("Port", "OSC Target", 1, 65535, 1, "", targetPort)
+      .addRawValueObserver(value -> {
+        this.targetPort = (int) value;
+        reconnect();
+      });
     prefs.getSignalSetting("Connection", "OSC Target", "Reconnect")
       .addSignalObserver(this::reconnect);
+    prefs.getSignalSetting("Inventory", "Remotes", "Print remotes")
+      .addSignalObserver(this::printInventory);
+    prefs.getSignalSetting("Stats", "Remotes", "Print OSC stats")
+      .addSignalObserver(this::printStats);
 
-    // Per-project knob routing, edited in Bitwig's Studio I/O panel and saved
-    // in the project file. Full OSC addresses, e.g.
-    // /lx/modulation/Globals/macro1 or /lx/mixer/channel/5/fader
-    final DocumentState documentState = host.getDocumentState();
-    for (int i = 0; i < NUM_REMOTE_CONTROLS; i++) {
-      final int index = i;
-      final SettableStringValue target =
-        documentState.getStringSetting("Knob " + (i + 1), "OSC Knob Targets", 60, "");
-      target.addValueObserver(value -> {
-        this.knobTargets[index] = normalizeTarget(value);
-        pushKnob(index);
-      });
+    this.trackBank = host.createTrackBank(NUM_TRACKS, 0, 0);
+    for (int t = 0; t < NUM_TRACKS; t++) {
+      final Track track = this.trackBank.getItemAt(t);
+      track.exists().markInterested();
+      track.name().markInterested();
+      final DeviceBank deviceBank = track.createDeviceBank(NUM_DEVICES);
+      for (int d = 0; d < NUM_DEVICES; d++) {
+        final int tn = t, dn = d;
+        final Device device = deviceBank.getDevice(d);
+        device.exists().markInterested();
+        device.name().addValueObserver(name -> this.deviceNames[tn][dn] = name);
+        final CursorRemoteControlsPage page =
+          device.createCursorRemoteControlsPage(NUM_KNOBS);
+        for (int k = 0; k < NUM_KNOBS; k++) {
+          final int ti = t, di = d, ki = k;
+          final RemoteControl knob = page.getParameter(k);
+          this.knobs[t][d][k] = knob;
+          knob.exists().markInterested();
+          knob.name().markInterested();
+          knob.modulatedValue().addValueObserver(value -> {
+            this.lastValues[ti][di][ki] = value;
+            final String path = this.bindings[ti][di][ki];
+            if (path != null) {
+              this.updateCounts[ti][di][ki]++;
+              send(path, (float) value);
+            }
+          });
+        }
+      }
     }
 
-    final Transport transport = host.createTransport();
-    transport.tempo().value().addRawValueObserver(value -> {
-      this.bpm = value;
-      if (this.sendTempo) {
-        send("/lx/tempo/setBPM", (float) value);
-      }
-    });
-    transport.isPlaying().addValueObserver(value -> {
-      this.playing = value;
-      if (!value) {
-        this.lastBeat = -1;
-      }
-    });
-    // LX expects an absolute 1-indexed beat count; Chromatik locks to it when
-    // its Tempo clock source is set to OSC.
-    transport.getPosition().addValueObserver(position -> {
-      if (!this.playing || !this.sendTempo) {
-        return;
-      }
-      final int beat = (int) Math.floor(position);
-      if (beat >= 0 && beat != this.lastBeat) {
-        this.lastBeat = beat;
-        send("/lx/tempo/beat", beat + 1);
-      }
-    });
-
-    final CursorTrack cursorTrack = host.createCursorTrack(0, 0);
-    final var cursorDevice = cursorTrack.createCursorDevice();
-    final CursorRemoteControlsPage remotes =
-      cursorDevice.createCursorRemoteControlsPage(NUM_REMOTE_CONTROLS);
-    for (int i = 0; i < NUM_REMOTE_CONTROLS; i++) {
-      final int index = i;
-      final RemoteControl control = remotes.getParameter(i);
-      control.markInterested();
-      control.value().addValueObserver(value -> {
-        this.knobValues[index] = value;
-        this.knobHasValue[index] = true;
-        final String target = this.knobTargets[index];
-        if (this.sendRemotes && target != null) {
-          send(target, (float) value);
-        }
-      });
-      control.name().markInterested();
-      control.name().addValueObserver(name -> {
-        this.knobNames[index] = name;
-        sendKnobLabel(index);
-      });
+    // Per-project mapping slots, edited in the Studio I/O panel
+    final DocumentState documentState = host.getDocumentState();
+    for (int s = 0; s < NUM_SLOTS; s++) {
+      final int slot = s;
+      documentState.getStringSetting("Map " + (s + 1), "OSC Mappings", 80, "")
+        .addValueObserver(value -> {
+          this.slotTexts[slot] = value;
+          rebuildBindings();
+        });
     }
 
     reconnect();
@@ -160,48 +147,100 @@ public class OscBridgeExtension extends ControllerExtension {
     host.showPopupNotification("OSC Bridge stopped");
   }
 
+  private void rebuildBindings() {
+    for (int t = 0; t < NUM_TRACKS; t++) {
+      for (int d = 0; d < NUM_DEVICES; d++) {
+        java.util.Arrays.fill(this.bindings[t][d], null);
+      }
+    }
+    for (String text : this.slotTexts) {
+      if (text == null || text.isBlank()) {
+        continue;
+      }
+      final Matcher m = SLOT.matcher(text.trim());
+      if (!m.matches()) {
+        host.errorln("OSC Bridge: bad mapping (want: t1.d1.k1 /osc/path): " + text);
+        continue;
+      }
+      final int t = Integer.parseInt(m.group(1)) - 1;
+      final int d = Integer.parseInt(m.group(2)) - 1;
+      final int k = Integer.parseInt(m.group(3)) - 1;
+      if (t < 0 || t >= NUM_TRACKS || d < 0 || d >= NUM_DEVICES || k < 0 || k >= NUM_KNOBS) {
+        host.errorln("OSC Bridge: mapping out of range (max t" + NUM_TRACKS
+          + ".d" + NUM_DEVICES + ".k" + NUM_KNOBS + "): " + text);
+        continue;
+      }
+      this.bindings[t][d][k] = m.group(4);
+      // push current value so Chromatik syncs on bind
+      send(m.group(4), (float) this.lastValues[t][d][k]);
+    }
+  }
+
+  private void printInventory() {
+    host.println("=== OSC Bridge remotes inventory ===");
+    int shown = 0;
+    for (int t = 0; t < NUM_TRACKS; t++) {
+      final Track track = this.trackBank.getItemAt(t);
+      if (!track.exists().get()) {
+        continue;
+      }
+      for (int d = 0; d < NUM_DEVICES; d++) {
+        for (int k = 0; k < NUM_KNOBS; k++) {
+          final RemoteControl knob = this.knobs[t][d][k];
+          if (!knob.exists().get()) {
+            continue;
+          }
+          final String bound = this.bindings[t][d][k];
+          host.println(String.format("t%d.d%d.k%d  %-20s %-20s %-16s %s",
+            t + 1, d + 1, k + 1,
+            trunc(track.name().get()), deviceName(t, d), trunc(knob.name().get()),
+            bound == null ? "" : "-> " + bound));
+          shown++;
+        }
+      }
+    }
+    host.println("=== " + shown + " remotes (banks: " + NUM_TRACKS + " tracks x "
+      + NUM_DEVICES + " devices; deeper items not shown) ===");
+  }
+
+  private String deviceName(int t, int d) {
+    return trunc(this.deviceNames[t][d] == null ? "?" : this.deviceNames[t][d]);
+  }
+
+  private void printStats() {
+    final long elapsed = Math.max(1, System.currentTimeMillis() - this.statsSinceMs);
+    host.println("=== OSC Bridge send stats (" + (elapsed / 1000.0) + "s window) ===");
+    for (int t = 0; t < NUM_TRACKS; t++) {
+      for (int d = 0; d < NUM_DEVICES; d++) {
+        for (int k = 0; k < NUM_KNOBS; k++) {
+          final long count = this.updateCounts[t][d][k];
+          if (count > 0) {
+            host.println(String.format("t%d.d%d.k%d  %d updates, %.1f/sec -> %s",
+              t + 1, d + 1, k + 1, count, count * 1000.0 / elapsed,
+              this.bindings[t][d][k]));
+            this.updateCounts[t][d][k] = 0;
+          }
+        }
+      }
+    }
+    this.statsSinceMs = System.currentTimeMillis();
+  }
+
+  private static String trunc(String s) {
+    if (s == null) {
+      return "";
+    }
+    return s.length() <= 20 ? s : s.substring(0, 19) + "…";
+  }
+
   private void reconnect() {
     try {
       this.osc = this.oscModule.connectToUdpServer(this.targetHost, this.targetPort, null);
-      if (this.sendTempo && this.bpm > 0) {
-        send("/lx/tempo/setBPM", (float) this.bpm);
-      }
-      for (int i = 0; i < NUM_REMOTE_CONTROLS; i++) {
-        pushKnob(i);
-      }
+      rebuildBindings();
     } catch (Exception e) {
       this.osc = null;
       host.errorln("OSC Bridge: cannot reach " + this.targetHost + ":" + this.targetPort
         + " — " + e.getMessage());
-    }
-  }
-
-  /** Re-sends a knob's current value and label, e.g. after a target or connection change. */
-  private void pushKnob(int index) {
-    final String target = this.knobTargets[index];
-    if (!this.sendRemotes || target == null) {
-      return;
-    }
-    if (this.knobHasValue[index]) {
-      send(target, (float) this.knobValues[index]);
-    }
-    sendKnobLabel(index);
-  }
-
-  /**
-   * If the target is a macro (".../macroN"), mirror the Bitwig knob name onto the
-   * modulator's matching label parameter (".../labelN"). Other targets have no
-   * label convention, so nothing is sent.
-   */
-  private void sendKnobLabel(int index) {
-    final String target = this.knobTargets[index];
-    final String name = this.knobNames[index];
-    if (!this.sendRemotes || target == null || name == null || name.isBlank()) {
-      return;
-    }
-    final Matcher m = MACRO_TARGET.matcher(target);
-    if (m.matches()) {
-      send(m.group(1) + "/label" + m.group(2), name);
     }
   }
 
@@ -215,19 +254,5 @@ public class OscBridgeExtension extends ControllerExtension {
     } catch (Exception e) {
       host.errorln("OSC Bridge: send failed (" + address + "): " + e.getMessage());
     }
-  }
-
-  private static String normalizeTarget(String target) {
-    String result = target.trim();
-    if (result.isEmpty()) {
-      return null;
-    }
-    if (!result.startsWith("/")) {
-      result = "/" + result;
-    }
-    while (result.endsWith("/")) {
-      result = result.substring(0, result.length() - 1);
-    }
-    return result.isEmpty() ? null : result;
   }
 }
