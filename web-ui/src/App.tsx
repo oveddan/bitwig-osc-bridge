@@ -1,0 +1,188 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ApiError,
+  bindParam as apiBindParam,
+  delay,
+  fetchChromatikParams,
+  fetchState,
+  type ChromatikParamsResponse,
+  type Snapshot,
+} from './api';
+import { StatusBar } from './components/StatusBar';
+import { RemotesPanel } from './components/RemotesPanel';
+import { SlotsPanel } from './components/SlotsPanel';
+import { ChromatikTree } from './components/ChromatikTree';
+import { ToastContext, useToastState } from './hooks/useToast';
+
+export default function App() {
+  const toastApi = useToastState();
+  const { toast } = toastApi;
+
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [selectedCoord, setSelectedCoord] = useState<string | null>(null);
+  const [slotFocused, setSlotFocused] = useState(-1);
+  const [flashCoord, setFlashCoord] = useState<string | null>(null);
+  const [paramsCache, setParamsCache] = useState<ChromatikParamsResponse | 'unreachable' | null>(null);
+
+  // Kept in a ref too so the poll loop (set up once) always sees the latest
+  // value without re-subscribing.
+  const slotFocusedRef = useRef(slotFocused);
+  slotFocusedRef.current = slotFocused;
+
+  const loadState = useCallback(async () => {
+    try {
+      const s = await fetchState();
+      setSnapshot(s);
+    } catch (e) {
+      toast('failed to load state: ' + (e instanceof Error ? e.message : String(e)), 'err');
+    }
+  }, [toast]);
+
+  const refetchStateSoon = useCallback(async () => {
+    await delay(400);
+    await loadState();
+  }, [loadState]);
+
+  const loadChromatikParams = useCallback(
+    async (currentSnapshot: Snapshot | null) => {
+      if (!currentSnapshot || !currentSnapshot.chromatikEnabled) return;
+      setParamsCache(null);
+      try {
+        const data = await fetchChromatikParams();
+        setParamsCache(data);
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 503) {
+          setParamsCache('unreachable');
+        } else if (e instanceof ApiError && e.status === 403) {
+          setParamsCache(null);
+        } else {
+          setParamsCache(null);
+          toast('failed to load params: ' + (e instanceof Error ? e.message : String(e)), 'err');
+        }
+      }
+    },
+    [toast],
+  );
+
+  // ------------------------------------------------------------ init + poll
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      await loadState();
+      // Read the snapshot back out via fetchState's own call chain isn't
+      // possible here, so we rely on a follow-up effect below to trigger the
+      // first chromatik param load once the snapshot exists.
+      if (cancelled) return;
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const chromatikLoadedRef = useRef(false);
+  useEffect(() => {
+    if (snapshot && !chromatikLoadedRef.current) {
+      chromatikLoadedRef.current = true;
+      void loadChromatikParams(snapshot);
+    }
+  }, [snapshot, loadChromatikParams]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function pollLoop() {
+      if (slotFocusedRef.current === -1) {
+        await loadState();
+      }
+      if (!cancelled) {
+        timer = setTimeout(pollLoop, 2000);
+      }
+    }
+    timer = setTimeout(pollLoop, 2000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [loadState]);
+
+  // ------------------------------------------------------------ actions
+
+  const selectRemote = useCallback((coord: string) => {
+    setSelectedCoord((prev) => (prev === coord ? null : coord));
+  }, []);
+
+  const bindParam = useCallback(
+    async (oscAddress: string) => {
+      if (!selectedCoord) {
+        toast('select a remote first', 'err');
+        return;
+      }
+      const coord = selectedCoord;
+      try {
+        await apiBindParam(coord, oscAddress);
+        toast('bound ' + coord + ' → ' + oscAddress, 'ok');
+        setFlashCoord(coord);
+        await refetchStateSoon();
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409) {
+          toast('all mapping slots are full', 'err');
+        } else {
+          toast('bind failed: ' + (e instanceof Error ? e.message : String(e)), 'err');
+        }
+      }
+    },
+    [selectedCoord, toast, refetchStateSoon],
+  );
+
+  if (!snapshot) {
+    return (
+      <ToastContext.Provider value={toastApi}>
+        <StatusBar snapshot={null} paramsCache={paramsCache} onOscTargetSaved={refetchStateSoon} />
+      </ToastContext.Provider>
+    );
+  }
+
+  return (
+    <ToastContext.Provider value={toastApi}>
+      <StatusBar snapshot={snapshot} paramsCache={paramsCache} onOscTargetSaved={refetchStateSoon} />
+      <div id="main">
+        <div className="panel" id="left">
+          <RemotesPanel
+            snapshot={snapshot}
+            selectedCoord={selectedCoord}
+            flashCoord={flashCoord}
+            onFlashDone={() => setFlashCoord(null)}
+            onSelect={selectRemote}
+            onRefetch={refetchStateSoon}
+          />
+        </div>
+
+        <div className="panel" id="right">
+          <div className="panel" id="right-top">
+            <div className="panel-head">
+              <h2>Mapping Slots</h2>
+            </div>
+            <div className="panel-body">
+              <SlotsPanel
+                snapshot={snapshot}
+                slotFocused={slotFocused}
+                onFocusChange={setSlotFocused}
+                onRefetch={refetchStateSoon}
+              />
+            </div>
+          </div>
+          <div className={'panel' + (snapshot.chromatikEnabled ? '' : ' hidden')} id="right-bottom">
+            <ChromatikTree
+              chromatikEnabled={snapshot.chromatikEnabled}
+              paramsCache={paramsCache}
+              onRefresh={() => loadChromatikParams(snapshot)}
+              onBindParam={bindParam}
+            />
+          </div>
+        </div>
+      </div>
+    </ToastContext.Provider>
+  );
+}

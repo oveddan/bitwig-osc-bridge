@@ -2,3 +2,10 @@ target/
 .idea/
 *.iml
 .DS_Store
+
+# web-ui (Vite + React + TypeScript source lives in web-ui/; build output is
+# generated into src/main/resources/web/ by `mvn package`)
+web-ui/node_modules/
+web-ui/dist/
+web-ui/*.tsbuildinfo
+src/main/resources/web/
