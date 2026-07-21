@@ -30,6 +30,12 @@ Grid LFO wobbling a remote knob reaches Chromatik, not just the knob's set posit
   (1-based track[.device].knob coordinate, then a full OSC address — `t.k` binds
   a track-level remote, `t.d.k` binds a device-level remote. Values are sent
   as normalized 0–1 floats — what LX's OSC handler expects for ranged parameters.)
+
+  Mappings can alternatively be written to `~/.bitwig-osc-bridge/mappings.txt`
+  (one slot line per line, `#` comments allowed) — the file fully replaces all
+  16 slots, applied within ~1s, and is persisted into the project via the same
+  Studio I/O slots, so external tooling (scripts, AI sessions) can create
+  bindings without opening the Studio I/O panel.
 - **Stats**: the "Print OSC stats" button logs per-binding update counts and
   rate (updates/sec) since the last dump — use it to measure the host's observer
   push rate against a fast modulator before relying on it for tight sync.

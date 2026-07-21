@@ -58,7 +58,11 @@ public class OscBridgeExtension extends ControllerExtension {
   private final String[][][] bindings = new String[NUM_TRACKS][NUM_DEVICES][NUM_KNOBS];
   private final double[][][] lastValues = new double[NUM_TRACKS][NUM_DEVICES][NUM_KNOBS];
   private final String[] slotTexts = new String[NUM_SLOTS];
+  private final SettableStringValue[] slotSettings = new SettableStringValue[NUM_SLOTS];
   private final String[][] deviceNames = new String[NUM_TRACKS][NUM_DEVICES];
+
+  private java.nio.file.Path mappingsPath;
+  private long mappingsLastModified;
 
   // track-level remote pages (t3.k1), separate from per-device pages
   private final RemoteControl[][] trackKnobs = new RemoteControl[NUM_TRACKS][NUM_KNOBS];
@@ -157,15 +161,26 @@ public class OscBridgeExtension extends ControllerExtension {
     final DocumentState documentState = host.getDocumentState();
     for (int s = 0; s < NUM_SLOTS; s++) {
       final int slot = s;
-      documentState.getStringSetting("Map " + (s + 1), "OSC Mappings", 80, "")
-        .addValueObserver(value -> {
-          this.slotTexts[slot] = value;
-          rebuildBindings();
-        });
+      final SettableStringValue setting =
+        documentState.getStringSetting("Map " + (s + 1), "OSC Mappings", 80, "");
+      this.slotSettings[slot] = setting;
+      setting.addValueObserver(value -> {
+        this.slotTexts[slot] = value;
+        rebuildBindings();
+      });
     }
 
     connect();
     host.showPopupNotification("OSC Bridge → " + this.targetHost + ":" + this.targetPort);
+
+    // Watch ~/.bitwig-osc-bridge/mappings.txt so external tooling can create
+    // bindings without the Studio I/O panel. Record the current state without
+    // applying it — a pre-existing file must not clobber the per-project slots
+    // just loaded from the Bitwig project — then poll for changes.
+    this.mappingsPath = java.nio.file.Paths.get(
+      System.getProperty("user.home"), ".bitwig-osc-bridge", "mappings.txt");
+    this.mappingsLastModified = mappingsFileLastModified();
+    host.scheduleTask(this::watchMappingsFile, 1000);
   }
 
   @Override
@@ -215,6 +230,73 @@ public class OscBridgeExtension extends ControllerExtension {
         this.bindings[t][d][k] = path;
         send(path, (float) this.lastValues[t][d][k]);
       }
+    }
+  }
+
+  private long mappingsFileLastModified() {
+    final java.io.File f = this.mappingsPath.toFile();
+    return f.exists() ? f.lastModified() : 0L;
+  }
+
+  /** Recurring poll (rescheduled every 1000ms) — must never die or stop rescheduling. */
+  private void watchMappingsFile() {
+    try {
+      final long modified = mappingsFileLastModified();
+      if (modified != this.mappingsLastModified) {
+        this.mappingsLastModified = modified;
+        if (modified != 0) {
+          applyMappingsFile();
+        }
+      }
+    } catch (Exception e) {
+      host.errorln("OSC Bridge: mappings watch failed: " + e.getMessage());
+    } finally {
+      host.scheduleTask(this::watchMappingsFile, 1000);
+    }
+  }
+
+  /**
+   * File fully replaces the 16 slots via SettableStringValue.set() — the
+   * existing per-slot observers pick it up and call rebuildBindings(), so
+   * validation/error paths are not duplicated here.
+   */
+  private void applyMappingsFile() {
+    try {
+      final java.util.List<String> lines = new java.util.ArrayList<>();
+      for (String rawLine : java.nio.file.Files.readAllLines(this.mappingsPath)) {
+        final String line = rawLine.trim();
+        if (line.isEmpty() || line.startsWith("#")) {
+          continue;
+        }
+        lines.add(line);
+      }
+      final int applied = Math.min(lines.size(), NUM_SLOTS);
+      for (int i = 0; i < NUM_SLOTS; i++) {
+        this.slotSettings[i].set(i < applied ? lines.get(i) : "");
+      }
+      final int dropped = lines.size() - applied;
+      if (dropped > 0) {
+        host.errorln("OSC Bridge: mappings.txt has " + lines.size() + " mappings, only the "
+          + "first " + NUM_SLOTS + " were applied, " + dropped + " dropped");
+      }
+      host.showPopupNotification(
+        "OSC Bridge: applied " + applied + " mappings from mappings.txt");
+
+      final StringBuilder ack = new StringBuilder();
+      ack.append("Applied ").append(applied).append(" mappings from mappings.txt\n");
+      for (int i = 0; i < applied; i++) {
+        ack.append(lines.get(i)).append("\n");
+      }
+      if (dropped > 0) {
+        ack.append(dropped).append(" mapping(s) dropped (max ").append(NUM_SLOTS).append("):\n");
+        for (int i = applied; i < lines.size(); i++) {
+          ack.append(lines.get(i)).append("\n");
+        }
+      }
+      emit(ack.toString(), "mappings-applied.txt");
+    } catch (Exception e) {
+      host.errorln("OSC Bridge: could not apply mappings.txt: " + e.getMessage());
+      emit("Error applying mappings.txt: " + e.getMessage(), "mappings-applied.txt");
     }
   }
 
