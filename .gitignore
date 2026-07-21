@@ -9,3 +9,7 @@ web-ui/node_modules/
 web-ui/dist/
 web-ui/*.tsbuildinfo
 src/main/resources/web/
+
+# mcp/ (stdio MCP server exposing the bridge's REST API to agents)
+mcp/node_modules/
+mcp/dist/

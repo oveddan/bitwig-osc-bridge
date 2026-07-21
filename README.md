@@ -101,3 +101,69 @@ canonical path (e.g. a MacroKnobs modulator labeled "Globals" is
 - Prior art in this repo's history: a tempo/beat-sync stream to `/lx/tempo`
   (dropped as out of scope) and a selected-device knob page (superseded by
   whole-project enumeration).
+
+## Agent API (MCP)
+
+[`mcp/`](mcp) is a small stdio MCP server that wraps the extension's embedded
+REST API (`/api/*`, served alongside the web UI on `127.0.0.1:3131` by
+default) as tools, so an AI agent can inspect and edit OSC mappings directly
+instead of going through the Studio I/O panel or the web UI.
+
+It discovers the running extension itself — no port to configure — by reading
+`~/.bitwig-osc-bridge/status.json` (written by the extension while its
+controller is enabled) fresh on every call.
+
+### Build
+
+```sh
+cd mcp
+npm install
+npm run build   # emits mcp/dist/index.js
+```
+
+### Register with an MCP client
+
+A repo-root [`.mcp.json`](.mcp.json) is already checked in:
+
+```json
+{
+  "mcpServers": {
+    "bitwig-osc-bridge": {
+      "command": "node",
+      "args": ["mcp/dist/index.js"]
+    }
+  }
+}
+```
+
+Point any stdio-capable MCP client (Claude Code, Claude Desktop, etc.) at
+this repo and it will pick that up automatically; for other clients, copy
+the `bitwig-osc-bridge` entry into their own MCP config, adjusting `args` to
+an absolute path to `mcp/dist/index.js` if needed.
+
+### Tools
+
+- `get_state` — full snapshot: remotes, probes, mapping slots, OSC target.
+  Start here.
+- `set_slot` — write one of the 16 mapping slots (`{ slot: 1-16, text }`).
+- `set_all_slots` — replace all 16 slots at once (`{ slots: string[16] }`).
+- `bind` — bind a remote coord to an OSC address, reusing an existing slot
+  for that coord or taking the first empty one (`{ coord, oscAddress }`).
+- `capture_probe` — pin a probe (1-8) to whatever's currently selected in
+  Bitwig, to reach devices nested too deep for the static track/device banks.
+- `release_probe` — unpin a probe so it follows Bitwig's selection again.
+- `set_probe_page` — switch which remote-controls page a probe exposes
+  (`{ probe: 1-8, pageIndex: 0-based }`).
+- `set_osc_target` — change the OSC send host/port (`{ host, port }`); the
+  controller must be re-enabled in Bitwig afterward to apply it.
+- `list_chromatik_params` — list OSC-addressable parameters from a running
+  Chromatik/LX instance, if the Chromatik integration is enabled.
+
+### Example flow
+
+1. `get_state` to see existing remotes and which coords are already bound.
+2. `bind({ coord: "t3.d1.k2", oscAddress: "/lx/modulation/Globals/macro2" })`
+   to wire a device remote knob to an OSC address (auto-picks a free slot).
+3. For a knob buried in a nested Grid chain not covered by the static banks,
+   select the target device in Bitwig, then `capture_probe({ probe: 1 })`
+   followed by `bind({ coord: "p1.k1", oscAddress: "..." })`.
