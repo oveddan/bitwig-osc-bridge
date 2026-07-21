@@ -5,6 +5,8 @@ export interface Remote {
   coord: string;
   trackName: string;
   deviceName: string | null;
+  pageIndex: number;
+  pageName: string;
   knobName: string;
   boundPath: string | null;
 }
@@ -15,12 +17,33 @@ export interface OscInfo {
   totalSends: number;
 }
 
+export interface ProbeKnob {
+  name: string;
+  exists: boolean;
+  boundPath: string | null;
+}
+
+export interface Probe {
+  index: number;
+  pinned: boolean;
+  trackName: string;
+  chainName: string;
+  deviceName: string;
+  deviceExists: boolean;
+  pageName: string;
+  pageIndex: number;
+  pageNames: string[];
+  knobs: ProbeKnob[];
+}
+
 export interface Snapshot {
   remotes: Remote[];
   slots: (string | null)[];
   osc: OscInfo;
   chromatikEnabled: boolean;
   httpPort: number;
+  // Older servers won't send this field — always guard with `?? []`.
+  probes?: Probe[];
 }
 
 export interface ChromatikParam {
@@ -93,6 +116,21 @@ export function putOscTarget(host: string, port: number): Promise<{ restartRequi
 
 export function fetchChromatikParams(): Promise<ChromatikParamsResponse> {
   return api<ChromatikParamsResponse>('/api/chromatik/params');
+}
+
+export function captureProbe(index1based: number): Promise<{ ok: true }> {
+  return api<{ ok: true }>(`/api/probes/${index1based}/capture`, { method: 'POST' });
+}
+
+export function releaseProbe(index1based: number): Promise<{ ok: true }> {
+  return api<{ ok: true }>(`/api/probes/${index1based}/release`, { method: 'POST' });
+}
+
+export function setProbePage(index1based: number, pageIndex: number): Promise<{ ok: true }> {
+  return api<{ ok: true }>(`/api/probes/${index1based}/page`, {
+    method: 'PUT',
+    body: JSON.stringify({ index: pageIndex }),
+  });
 }
 
 export function delay(ms: number): Promise<void> {

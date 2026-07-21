@@ -31,7 +31,7 @@ export function RemotesPanel({ snapshot, selectedCoord, flashCoord, onFlashDone,
     const byTrack = new Map<string, Map<string, Remote[]>>();
     for (const r of snapshot.remotes) {
       if (f) {
-        const hay = [r.coord, r.trackName, r.deviceName, r.knobName, r.boundPath]
+        const hay = [r.coord, r.trackName, r.deviceName, r.pageName, r.knobName, r.boundPath]
           .filter(Boolean)
           .join(' ')
           .toLowerCase();
@@ -78,7 +78,7 @@ export function RemotesPanel({ snapshot, selectedCoord, flashCoord, onFlashDone,
       </div>
       <div className="hint">{hint}</div>
       <div className="panel-body">
-        <table className="remotes">
+        <table className="remotes-table">
           <tbody>
             {Array.from(groups.entries()).map(([trackName, devMap]) => (
               <GroupRows
@@ -157,11 +157,79 @@ function DeviceRows({
   onClear: (coord: string) => void;
 }) {
   const devLabel = devKey === TRACK_REMOTE_KEY ? 'track remote' : devKey;
+  const distinctPages = new Set(remotes.map((r) => r.pageIndex));
+  const multiPage = distinctPages.size > 1;
+
+  const pageGroups = useMemo(() => {
+    const map = new Map<number, Remote[]>();
+    for (const r of remotes) {
+      if (!map.has(r.pageIndex)) map.set(r.pageIndex, []);
+      map.get(r.pageIndex)!.push(r);
+    }
+    return map;
+  }, [remotes]);
+
   return (
     <>
       <tr>
         <td colSpan={4} className="device-head">
           {devLabel}
+        </td>
+      </tr>
+      {multiPage
+        ? Array.from(pageGroups.entries()).map(([pageIndex, pageRemotes]) => (
+            <PageRows
+              key={pageIndex}
+              pageIndex={pageIndex}
+              pageName={pageRemotes[0]?.pageName ?? ''}
+              remotes={pageRemotes}
+              selectedCoord={selectedCoord}
+              flashCoord={flashCoord}
+              onFlashDone={onFlashDone}
+              onSelect={onSelect}
+              onClear={onClear}
+            />
+          ))
+        : remotes.map((r) => (
+            <RemoteRow
+              key={r.coord}
+              remote={r}
+              selected={r.coord === selectedCoord}
+              flash={r.coord === flashCoord}
+              onFlashDone={onFlashDone}
+              onSelect={onSelect}
+              onClear={onClear}
+            />
+          ))}
+    </>
+  );
+}
+
+function PageRows({
+  pageIndex,
+  pageName,
+  remotes,
+  selectedCoord,
+  flashCoord,
+  onFlashDone,
+  onSelect,
+  onClear,
+}: {
+  pageIndex: number;
+  pageName: string;
+  remotes: Remote[];
+  selectedCoord: string | null;
+  flashCoord: string | null;
+  onFlashDone: () => void;
+  onSelect: (coord: string) => void;
+  onClear: (coord: string) => void;
+}) {
+  const label = pageName || `Page ${pageIndex}`;
+  return (
+    <>
+      <tr>
+        <td colSpan={4} className="page-head">
+          {label}
         </td>
       </tr>
       {remotes.map((r) => (
@@ -204,12 +272,18 @@ function RemoteRow({
         onSelect(remote.coord);
       }}
     >
-      <td className="coord">{remote.coord}</td>
-      <td className="knob">{remote.knobName}</td>
-      <td className={'bound' + (remote.boundPath ? '' : ' empty')}>
-        {remote.boundPath ? <span>{remote.boundPath}</span> : <span className="empty">—</span>}
+      <td className="cell-coord">{remote.coord}</td>
+      <td className="cell-knob">{remote.knobName}</td>
+      <td className="cell-bound">
+        {remote.boundPath ? (
+          <span className="bound-chip" title={remote.boundPath}>
+            {remote.boundPath}
+          </span>
+        ) : (
+          <span className="bound-empty">—</span>
+        )}
       </td>
-      <td className="clear">
+      <td className="cell-clear">
         {remote.boundPath ? (
           <button
             className="clear-btn"

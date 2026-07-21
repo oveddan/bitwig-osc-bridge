@@ -14,10 +14,14 @@ import com.bitwig.extension.api.opensoundcontrol.OscConnection;
 import com.bitwig.extension.api.opensoundcontrol.OscModule;
 import com.bitwig.extension.controller.ControllerExtension;
 import com.bitwig.extension.controller.api.ControllerHost;
+import com.bitwig.extension.controller.api.CursorDeviceFollowMode;
 import com.bitwig.extension.controller.api.CursorRemoteControlsPage;
+import com.bitwig.extension.controller.api.CursorTrack;
 import com.bitwig.extension.controller.api.Device;
 import com.bitwig.extension.controller.api.DeviceBank;
+import com.bitwig.extension.controller.api.DeviceChain;
 import com.bitwig.extension.controller.api.DocumentState;
+import com.bitwig.extension.controller.api.PinnableCursorDevice;
 import com.bitwig.extension.controller.api.Preferences;
 import com.bitwig.extension.controller.api.RemoteControl;
 import com.bitwig.extension.controller.api.SettableBooleanValue;
@@ -42,8 +46,19 @@ import dev.oveddan.oscbridge.web.WebServer;
  * modulated value (modulation included, host control-rate push), so grid
  * LFOs/followers reach Chromatik, not just the knob's set position.
  *
- * Slot syntax: t<track>.d<device>.k<knob> <osc path>   (1-based indices)
- * e.g.  t3.d1.k2 /lx/modulation/Globals/macro2
+ * Slot syntax: t<track>.d<device>.p<page>.k<knob> <osc path>   (1-based
+ * indices; .d<device> and .p<page> are both optional — omitted device means
+ * a track-level remote, omitted page means page 1)
+ * e.g.  t3.d1.k2 /lx/modulation/Globals/macro2 (page 1)
+ * e.g.  t3.d1.p2.k1 /lx/modulation/Globals/macro3 (page 2)
+ * Each track and each device exposes NUM_PAGES independent, named remote-
+ * controls page cursors (t<track>-page-<n> / t<track>-d<device>-page-<n>),
+ * so all pages are always live and addressable regardless of which page is
+ * selected in Bitwig's UI.
+ * Probes reach nested devices (Grid FX chains etc.) that the static banks
+ * above cannot address: p<probe>.k<knob> <osc path>, e.g. p1.k3 /lx/foo —
+ * see the "probes" section of the web UI to capture the current Bitwig
+ * device selection into a probe slot.
  * Use the "Print remotes" button (controller preferences) to dump the
  * coordinate inventory to the controller console.
  */
@@ -52,11 +67,16 @@ public class OscBridgeExtension extends ControllerExtension {
   private static final int NUM_TRACKS = 32;
   private static final int NUM_DEVICES = 8;
   private static final int NUM_KNOBS = 8;
+  private static final int NUM_PAGES = 4;
   private static final int NUM_SLOTS = 16;
+  private static final int NUM_PROBES = 8;
 
-  // t3.k1 = track-level remote; t3.d2.k1 = device-level remote
+  // t3.k1 = track-level remote (page 1); t3.d2.k1 = device-level remote (page 1);
+  // t3.p2.k1 / t3.d2.p2.k1 = page 2 (and beyond) of the same;
+  // p1.k1 = probe remote (follow-selection cursor, reaches nested devices)
+  // Group numbers: 1=track, 2=device, 3=page, 4=probe, 5=knob, 6=osc path.
   private static final Pattern SLOT =
-    Pattern.compile("^t(\\d+)(?:\\.d(\\d+))?\\.k(\\d+)\\s+(/\\S+)$");
+    Pattern.compile("^(?:t(\\d+)(?:\\.d(\\d+))?(?:\\.p(\\d+))?|p(\\d+))\\.k(\\d+)\\s+(/\\S+)$");
 
   private static final int DEFAULT_HTTP_PORT = 3131;
 
@@ -79,10 +99,16 @@ public class OscBridgeExtension extends ControllerExtension {
   private long tickCount = 0;
 
   private TrackBank trackBank;
-  private final RemoteControl[][][] knobs =
-    new RemoteControl[NUM_TRACKS][NUM_DEVICES][NUM_KNOBS];
-  private final String[][][] bindings = new String[NUM_TRACKS][NUM_DEVICES][NUM_KNOBS];
-  private final double[][][] lastValues = new double[NUM_TRACKS][NUM_DEVICES][NUM_KNOBS];
+  // device-level remotes: [track][device][page][knob]
+  private final RemoteControl[][][][] knobs =
+    new RemoteControl[NUM_TRACKS][NUM_DEVICES][NUM_PAGES][NUM_KNOBS];
+  private final String[][][][] bindings =
+    new String[NUM_TRACKS][NUM_DEVICES][NUM_PAGES][NUM_KNOBS];
+  private final double[][][][] lastValues =
+    new double[NUM_TRACKS][NUM_DEVICES][NUM_PAGES][NUM_KNOBS];
+  // one independent, named cursor per (track, device, page) — see class javadoc
+  private final CursorRemoteControlsPage[][][] devicePages =
+    new CursorRemoteControlsPage[NUM_TRACKS][NUM_DEVICES][NUM_PAGES];
   private final String[] slotTexts = new String[NUM_SLOTS];
   private final SettableStringValue[] slotSettings = new SettableStringValue[NUM_SLOTS];
   private final String[][] deviceNames = new String[NUM_TRACKS][NUM_DEVICES];
@@ -90,15 +116,30 @@ public class OscBridgeExtension extends ControllerExtension {
   private java.nio.file.Path mappingsPath;
   private long mappingsLastModified;
 
-  // track-level remote pages (t3.k1), separate from per-device pages
-  private final RemoteControl[][] trackKnobs = new RemoteControl[NUM_TRACKS][NUM_KNOBS];
-  private final String[][] trackBindings = new String[NUM_TRACKS][NUM_KNOBS];
-  private final double[][] trackLastValues = new double[NUM_TRACKS][NUM_KNOBS];
-  private final long[][] trackCounts = new long[NUM_TRACKS][NUM_KNOBS];
+  // track-level remote pages (t3.k1), separate from per-device pages: [track][page][knob]
+  private final RemoteControl[][][] trackKnobs = new RemoteControl[NUM_TRACKS][NUM_PAGES][NUM_KNOBS];
+  private final String[][][] trackBindings = new String[NUM_TRACKS][NUM_PAGES][NUM_KNOBS];
+  private final double[][][] trackLastValues = new double[NUM_TRACKS][NUM_PAGES][NUM_KNOBS];
+  private final long[][][] trackCounts = new long[NUM_TRACKS][NUM_PAGES][NUM_KNOBS];
+  // one independent, named cursor per (track, page) — see class javadoc
+  private final CursorRemoteControlsPage[][] trackPages =
+    new CursorRemoteControlsPage[NUM_TRACKS][NUM_PAGES];
 
   // update-rate measurement, dumped by the "Print OSC stats" button
-  private final long[][][] updateCounts = new long[NUM_TRACKS][NUM_DEVICES][NUM_KNOBS];
+  private final long[][][][] updateCounts =
+    new long[NUM_TRACKS][NUM_DEVICES][NUM_PAGES][NUM_KNOBS];
   private long statsSinceMs = 0;
+
+  // Probes: follow-selection CursorTrack + PinnableCursorDevice pairs,
+  // pinnable to any device (including nested Grid FX chains) the user
+  // selects in Bitwig. See class javadoc "p<probe>.k<knob>" slot syntax.
+  private final CursorTrack[] probeTracks = new CursorTrack[NUM_PROBES];
+  private final PinnableCursorDevice[] probeDevices = new PinnableCursorDevice[NUM_PROBES];
+  private final DeviceChain[] probeChains = new DeviceChain[NUM_PROBES];
+  private final CursorRemoteControlsPage[] probePages = new CursorRemoteControlsPage[NUM_PROBES];
+  private final RemoteControl[][] probeKnobs = new RemoteControl[NUM_PROBES][NUM_KNOBS];
+  private final String[][] probeBindings = new String[NUM_PROBES][NUM_KNOBS];
+  private final double[][] lastProbeValues = new double[NUM_PROBES][NUM_KNOBS];
 
   protected OscBridgeExtension(OscBridgeExtensionDefinition definition, ControllerHost host) {
     super(definition, host);
@@ -149,22 +190,35 @@ public class OscBridgeExtension extends ControllerExtension {
       final Track track = this.trackBank.getItemAt(t);
       track.exists().markInterested();
       track.name().markInterested();
-      final CursorRemoteControlsPage trackPage =
-        track.createCursorRemoteControlsPage(NUM_KNOBS);
-      for (int k = 0; k < NUM_KNOBS; k++) {
-        final int ti = t, ki = k;
-        final RemoteControl knob = trackPage.getParameter(k);
-        this.trackKnobs[t][k] = knob;
-        knob.exists().markInterested();
-        knob.name().markInterested();
-        knob.modulatedValue().addValueObserver(value -> {
-          this.trackLastValues[ti][ki] = value;
-          final String path = this.trackBindings[ti][ki];
-          if (path != null) {
-            this.trackCounts[ti][ki]++;
-            send(path, (float) value);
-          }
-        });
+      // NUM_PAGES independent, named page cursors — unlike the follow-UI-selection
+      // overload, these don't retarget when the user flips pages in Bitwig.
+      for (int p = 0; p < NUM_PAGES; p++) {
+        final int ti = t, pi = p;
+        final CursorRemoteControlsPage trackPage =
+          track.createCursorRemoteControlsPage("t" + t + "-page-" + p, NUM_KNOBS, "");
+        trackPage.selectedPageIndex().markInterested();
+        trackPage.pageCount().markInterested();
+        trackPage.getName().markInterested();
+        this.trackPages[t][p] = trackPage;
+        for (int k = 0; k < NUM_KNOBS; k++) {
+          final int ki = k;
+          final RemoteControl knob = trackPage.getParameter(k);
+          this.trackKnobs[t][p][k] = knob;
+          knob.exists().markInterested();
+          knob.name().markInterested();
+          knob.modulatedValue().addValueObserver(value -> {
+            this.trackLastValues[ti][pi][ki] = value;
+            final String path = this.trackBindings[ti][pi][ki];
+            // Only stream while the cursor is actually parked on page pi — an
+            // unparked cursor (e.g. still settling, or the page doesn't
+            // exist) would otherwise stream whatever page Bitwig clamped it
+            // to (usually page 1) under this coord's path.
+            if (path != null && this.trackPages[ti][pi].selectedPageIndex().get() == pi) {
+              this.trackCounts[ti][pi][ki]++;
+              send(path, (float) value);
+            }
+          });
+        }
       }
       final DeviceBank deviceBank = track.createDeviceBank(NUM_DEVICES);
       for (int d = 0; d < NUM_DEVICES; d++) {
@@ -172,23 +226,78 @@ public class OscBridgeExtension extends ControllerExtension {
         final Device device = deviceBank.getDevice(d);
         device.exists().markInterested();
         device.name().addValueObserver(name -> this.deviceNames[tn][dn] = name);
-        final CursorRemoteControlsPage page =
-          device.createCursorRemoteControlsPage(NUM_KNOBS);
-        for (int k = 0; k < NUM_KNOBS; k++) {
-          final int ti = t, di = d, ki = k;
-          final RemoteControl knob = page.getParameter(k);
-          this.knobs[t][d][k] = knob;
-          knob.exists().markInterested();
-          knob.name().markInterested();
-          knob.modulatedValue().addValueObserver(value -> {
-            this.lastValues[ti][di][ki] = value;
-            final String path = this.bindings[ti][di][ki];
-            if (path != null) {
-              this.updateCounts[ti][di][ki]++;
-              send(path, (float) value);
-            }
-          });
+        for (int p = 0; p < NUM_PAGES; p++) {
+          final int ti = t, di = d, pi = p;
+          final CursorRemoteControlsPage page = device.createCursorRemoteControlsPage(
+            "t" + t + "-d" + d + "-page-" + p, NUM_KNOBS, "");
+          page.selectedPageIndex().markInterested();
+          page.pageCount().markInterested();
+          page.getName().markInterested();
+          this.devicePages[t][d][p] = page;
+          for (int k = 0; k < NUM_KNOBS; k++) {
+            final int ki = k;
+            final RemoteControl knob = page.getParameter(k);
+            this.knobs[t][d][p][k] = knob;
+            knob.exists().markInterested();
+            knob.name().markInterested();
+            knob.modulatedValue().addValueObserver(value -> {
+              this.lastValues[ti][di][pi][ki] = value;
+              final String path = this.bindings[ti][di][pi][ki];
+              // Gate the send on the cursor being parked on page pi — see the
+              // matching comment on the track-page observer above.
+              if (path != null && this.devicePages[ti][di][pi].selectedPageIndex().get() == pi) {
+                this.updateCounts[ti][di][pi][ki]++;
+                send(path, (float) value);
+              }
+            });
+          }
         }
+      }
+    }
+
+    // Probes: 8 follow-selection cursor pairs, pinnable to any device
+    // (however deeply nested) the user selects in Bitwig.
+    for (int i = 0; i < NUM_PROBES; i++) {
+      final int pi = i;
+      final CursorTrack probeTrack = host.createCursorTrack(
+        "probe-track-" + i, "Probe " + (i + 1) + " Track", 0, 0, true);
+      probeTrack.isPinned().markInterested();
+      probeTrack.name().markInterested();
+      this.probeTracks[i] = probeTrack;
+
+      final PinnableCursorDevice probeDevice = probeTrack.createCursorDevice(
+        "probe-device-" + i, "Probe " + (i + 1), 0, CursorDeviceFollowMode.FOLLOW_SELECTION);
+      probeDevice.isPinned().markInterested();
+      probeDevice.name().markInterested();
+      probeDevice.exists().markInterested();
+      probeDevice.presetName().markInterested();
+      this.probeDevices[i] = probeDevice;
+
+      final DeviceChain probeChain = probeDevice.deviceChain();
+      probeChain.name().markInterested();
+      this.probeChains[i] = probeChain;
+
+      final CursorRemoteControlsPage probePage =
+        probeDevice.createCursorRemoteControlsPage("probe-page-" + i, NUM_KNOBS, "");
+      probePage.pageNames().markInterested();
+      probePage.pageCount().markInterested();
+      probePage.selectedPageIndex().markInterested();
+      probePage.getName().markInterested();
+      this.probePages[i] = probePage;
+
+      for (int k = 0; k < NUM_KNOBS; k++) {
+        final int ki = k;
+        final RemoteControl knob = probePage.getParameter(k);
+        this.probeKnobs[i][k] = knob;
+        knob.exists().markInterested();
+        knob.name().markInterested();
+        knob.modulatedValue().addValueObserver(value -> {
+          this.lastProbeValues[pi][ki] = value;
+          final String path = this.probeBindings[pi][ki];
+          if (path != null) {
+            send(path, (float) value);
+          }
+        });
       }
     }
 
@@ -237,8 +346,12 @@ public class OscBridgeExtension extends ControllerExtension {
         this::setAllSlotTexts,
         this::bindSlot,
         this::setOscTargetPref,
+        this::captureProbe,
+        this::releaseProbe,
+        this::setProbePage,
         SLOT,
         NUM_SLOTS,
+        NUM_PROBES,
         this.chromatikClient);
       final int boundPort = this.webServer.getPort();
       final String url = "http://127.0.0.1:" + boundPort + "/";
@@ -274,6 +387,7 @@ public class OscBridgeExtension extends ControllerExtension {
   private void tick() {
     try {
       drainMutationQueue();
+      pinRemoteControlsPages();
       this.tickCount++;
       if (this.tickCount % 4 == 0) {
         watchMappingsFile();
@@ -284,6 +398,46 @@ public class OscBridgeExtension extends ControllerExtension {
     } finally {
       host.scheduleTask(this::tick, 250);
     }
+  }
+
+  /**
+   * Independent {@code CursorRemoteControlsPage} cursors start wherever Bitwig
+   * puts them; this idempotently parks cursor {@code p} on page index
+   * {@code p} every tick, self-healing if Bitwig moves it (e.g. the user
+   * deletes an earlier page). Control-surface-thread only.
+   */
+  private void pinRemoteControlsPages() {
+    for (int t = 0; t < NUM_TRACKS; t++) {
+      for (int p = 0; p < NUM_PAGES; p++) {
+        pinPage(this.trackPages[t][p], p);
+      }
+      for (int d = 0; d < NUM_DEVICES; d++) {
+        for (int p = 0; p < NUM_PAGES; p++) {
+          pinPage(this.devicePages[t][d][p], p);
+        }
+      }
+    }
+  }
+
+  private static void pinPage(CursorRemoteControlsPage page, int p) {
+    if (page.pageCount().get() > p && page.selectedPageIndex().get() != p) {
+      page.selectedPageIndex().set(p);
+    }
+  }
+
+  /**
+   * A page-cursor slot is listable in the snapshot/inventory iff the page it
+   * targets actually exists (page 0 is assumed to always exist; deeper pages
+   * require {@code pageCount() > p}) and the cursor has already been parked
+   * there by {@link #pinRemoteControlsPages()} — avoids duplicate/wrong
+   * listings during the first few ticks after an independent cursor is
+   * created, before it has settled onto its target page.
+   */
+  private static boolean pageIsListable(CursorRemoteControlsPage page, int p) {
+    if (!(p == 0 || p < page.pageCount().get())) {
+      return false;
+    }
+    return page.selectedPageIndex().get() == p;
   }
 
   private void drainMutationQueue() {
@@ -377,16 +531,50 @@ public class OscBridgeExtension extends ControllerExtension {
     return -1;
   }
 
+  /** Omits the ".p" segment for page 1 (absent or "1") so legacy coords stay canonical. */
   private static String canonicalCoord(Matcher slotMatch) {
     final String t = slotMatch.group(1);
     final String d = slotMatch.group(2);
-    final String k = slotMatch.group(3);
-    return d == null ? ("t" + t + ".k" + k) : ("t" + t + ".d" + d + ".k" + k);
+    final String page = slotMatch.group(3);
+    final String probe = slotMatch.group(4);
+    final String k = slotMatch.group(5);
+    if (probe != null) {
+      return "p" + probe + ".k" + k;
+    }
+    final String pageSuffix = (page == null || "1".equals(page)) ? "" : (".p" + page);
+    return d == null
+      ? ("t" + t + pageSuffix + ".k" + k)
+      : ("t" + t + ".d" + d + pageSuffix + ".k" + k);
   }
 
   private void setOscTargetPref(String newHost, int newPort) {
     this.hostSetting.set(newHost);
     this.portSetting.setRaw(newPort);
+  }
+
+  private void captureProbe(int index0based) {
+    this.probeTracks[index0based].isPinned().set(true);
+    this.probeDevices[index0based].isPinned().set(true);
+  }
+
+  private void releaseProbe(int index0based) {
+    this.probeTracks[index0based].isPinned().set(false);
+    this.probeDevices[index0based].isPinned().set(false);
+  }
+
+  private void setProbePage(int index0based, int pageIndex) {
+    final CursorRemoteControlsPage page = this.probePages[index0based];
+    final int count = page.pageCount().get();
+    if (count == 0) {
+      host.errorln("OSC Bridge: probe " + (index0based + 1) + " has no remote-control pages");
+      return;
+    }
+    if (pageIndex < 0 || pageIndex >= count) {
+      host.errorln("OSC Bridge: probe " + (index0based + 1) + " page " + pageIndex
+        + " out of range (0.." + (count - 1) + ")");
+      return;
+    }
+    page.selectedPageIndex().set(pageIndex);
   }
 
   /** Traversal mirrors {@link #printInventory()}; rebuilds the volatile read-model. */
@@ -398,30 +586,50 @@ public class OscBridgeExtension extends ControllerExtension {
         continue;
       }
       final String trackName = track.name().get();
-      for (int k = 0; k < NUM_KNOBS; k++) {
-        final RemoteControl knob = this.trackKnobs[t][k];
-        if (!knob.exists().get()) {
+      for (int p = 0; p < NUM_PAGES; p++) {
+        final CursorRemoteControlsPage trackPage = this.trackPages[t][p];
+        if (!pageIsListable(trackPage, p)) {
           continue;
         }
-        remotes.add(new Snapshot.Remote(
-          "t" + (t + 1) + ".k" + (k + 1),
-          trackName,
-          null,
-          knob.name().get(),
-          this.trackBindings[t][k]));
-      }
-      for (int d = 0; d < NUM_DEVICES; d++) {
+        final String pageName = trackPage.getName().get();
+        final String pageSuffix = p == 0 ? "" : (".p" + (p + 1));
         for (int k = 0; k < NUM_KNOBS; k++) {
-          final RemoteControl knob = this.knobs[t][d][k];
+          final RemoteControl knob = this.trackKnobs[t][p][k];
           if (!knob.exists().get()) {
             continue;
           }
           remotes.add(new Snapshot.Remote(
-            "t" + (t + 1) + ".d" + (d + 1) + ".k" + (k + 1),
+            "t" + (t + 1) + pageSuffix + ".k" + (k + 1),
             trackName,
-            this.deviceNames[t][d] == null ? "?" : this.deviceNames[t][d],
+            null,
+            p + 1,
+            pageName,
             knob.name().get(),
-            this.bindings[t][d][k]));
+            this.trackBindings[t][p][k]));
+        }
+      }
+      for (int d = 0; d < NUM_DEVICES; d++) {
+        for (int p = 0; p < NUM_PAGES; p++) {
+          final CursorRemoteControlsPage devicePage = this.devicePages[t][d][p];
+          if (!pageIsListable(devicePage, p)) {
+            continue;
+          }
+          final String pageName = devicePage.getName().get();
+          final String pageSuffix = p == 0 ? "" : (".p" + (p + 1));
+          for (int k = 0; k < NUM_KNOBS; k++) {
+            final RemoteControl knob = this.knobs[t][d][p][k];
+            if (!knob.exists().get()) {
+              continue;
+            }
+            remotes.add(new Snapshot.Remote(
+              "t" + (t + 1) + ".d" + (d + 1) + pageSuffix + ".k" + (k + 1),
+              trackName,
+              this.deviceNames[t][d] == null ? "?" : this.deviceNames[t][d],
+              p + 1,
+              pageName,
+              knob.name().get(),
+              this.bindings[t][d][p][k]));
+          }
         }
       }
     }
@@ -431,19 +639,51 @@ public class OscBridgeExtension extends ControllerExtension {
       slots.add(this.slotTexts[i] == null ? "" : this.slotTexts[i]);
     }
 
+    final List<Snapshot.Probe> probes = new ArrayList<>(NUM_PROBES);
+    for (int p = 0; p < NUM_PROBES; p++) {
+      final CursorTrack track = this.probeTracks[p];
+      final PinnableCursorDevice device = this.probeDevices[p];
+      final CursorRemoteControlsPage page = this.probePages[p];
+      final List<Snapshot.ProbeKnob> knobsList = new ArrayList<>(NUM_KNOBS);
+      for (int k = 0; k < NUM_KNOBS; k++) {
+        final RemoteControl knob = this.probeKnobs[p][k];
+        knobsList.add(new Snapshot.ProbeKnob(
+          knob.name().get(), knob.exists().get(), this.probeBindings[p][k]));
+      }
+      probes.add(new Snapshot.Probe(
+        p + 1,
+        device.isPinned().get() && track.isPinned().get(),
+        track.name().get(),
+        this.probeChains[p].name().get(),
+        device.name().get(),
+        device.exists().get(),
+        page.getName().get(),
+        page.selectedPageIndex().get(),
+        java.util.Arrays.asList(page.pageNames().get()),
+        knobsList));
+    }
+
     final Snapshot.OscTarget oscTarget =
       new Snapshot.OscTarget(this.targetHost, this.targetPort, this.totalSends);
 
     final int httpPort = this.webServer == null ? -1 : this.webServer.getPort();
-    this.snapshot = new Snapshot(remotes, slots, oscTarget, this.chromatikEnabled, httpPort);
+    this.snapshot =
+      new Snapshot(remotes, slots, oscTarget, this.chromatikEnabled, httpPort, probes);
   }
 
   private void rebuildBindings() {
     for (int t = 0; t < NUM_TRACKS; t++) {
-      java.util.Arrays.fill(this.trackBindings[t], null);
-      for (int d = 0; d < NUM_DEVICES; d++) {
-        java.util.Arrays.fill(this.bindings[t][d], null);
+      for (int p = 0; p < NUM_PAGES; p++) {
+        java.util.Arrays.fill(this.trackBindings[t][p], null);
       }
+      for (int d = 0; d < NUM_DEVICES; d++) {
+        for (int p = 0; p < NUM_PAGES; p++) {
+          java.util.Arrays.fill(this.bindings[t][d][p], null);
+        }
+      }
+    }
+    for (int p = 0; p < NUM_PROBES; p++) {
+      java.util.Arrays.fill(this.probeBindings[p], null);
     }
     for (String text : this.slotTexts) {
       if (text == null || text.isBlank()) {
@@ -451,29 +691,55 @@ public class OscBridgeExtension extends ControllerExtension {
       }
       final Matcher m = SLOT.matcher(text.trim());
       if (!m.matches()) {
-        host.errorln("OSC Bridge: bad mapping (want: t1.k1 /osc/path or t1.d1.k1 /osc/path): " + text);
+        host.errorln("OSC Bridge: bad mapping (want: t1.k1 /osc/path, t1.d1.k1 /osc/path, "
+          + "t1.p2.k1 /osc/path, t1.d1.p2.k1 /osc/path, or p1.k1 /osc/path): " + text);
+        continue;
+      }
+      final int k = Integer.parseInt(m.group(5)) - 1;
+      final String path = m.group(6);
+      if (k < 0 || k >= NUM_KNOBS) {
+        host.errorln("OSC Bridge: mapping out of range (max k" + NUM_KNOBS + "): " + text);
+        continue;
+      }
+      if (m.group(4) != null) {
+        final int probe = Integer.parseInt(m.group(4)) - 1;
+        if (probe < 0 || probe >= NUM_PROBES) {
+          host.errorln("OSC Bridge: probe out of range (max p" + NUM_PROBES + "): " + text);
+          continue;
+        }
+        this.probeBindings[probe][k] = path;
+        send(path, (float) this.lastProbeValues[probe][k]);
         continue;
       }
       final int t = Integer.parseInt(m.group(1)) - 1;
-      final int k = Integer.parseInt(m.group(3)) - 1;
-      final String path = m.group(4);
-      if (t < 0 || t >= NUM_TRACKS || k < 0 || k >= NUM_KNOBS) {
-        host.errorln("OSC Bridge: mapping out of range (max t" + NUM_TRACKS
-          + ".k" + NUM_KNOBS + "): " + text);
+      if (t < 0 || t >= NUM_TRACKS) {
+        host.errorln("OSC Bridge: mapping out of range (max t" + NUM_TRACKS + "): " + text);
+        continue;
+      }
+      final String pageText = m.group(3);
+      final int page = pageText == null ? 0 : (Integer.parseInt(pageText) - 1);
+      if (page < 0 || page >= NUM_PAGES) {
+        host.errorln("OSC Bridge: page out of range (max p" + NUM_PAGES + "): " + text);
         continue;
       }
       if (m.group(2) == null) {
-        this.trackBindings[t][k] = path;
-        // push current value so the receiver syncs on bind
-        send(path, (float) this.trackLastValues[t][k]);
+        this.trackBindings[t][page][k] = path;
+        // push current value so the receiver syncs on bind — but only if the
+        // cursor is actually parked on this page; otherwise lastValues holds
+        // whatever page the cursor is clamped to, not page `page`.
+        if (this.trackPages[t][page].selectedPageIndex().get() == page) {
+          send(path, (float) this.trackLastValues[t][page][k]);
+        }
       } else {
         final int d = Integer.parseInt(m.group(2)) - 1;
         if (d < 0 || d >= NUM_DEVICES) {
           host.errorln("OSC Bridge: device out of range (max d" + NUM_DEVICES + "): " + text);
           continue;
         }
-        this.bindings[t][d][k] = path;
-        send(path, (float) this.lastValues[t][d][k]);
+        this.bindings[t][d][page][k] = path;
+        if (this.devicePages[t][d][page].selectedPageIndex().get() == page) {
+          send(path, (float) this.lastValues[t][d][page][k]);
+        }
       }
     }
   }
@@ -551,35 +817,72 @@ public class OscBridgeExtension extends ControllerExtension {
       if (!track.exists().get()) {
         continue;
       }
-      for (int k = 0; k < NUM_KNOBS; k++) {
-        final RemoteControl knob = this.trackKnobs[t][k];
-        if (!knob.exists().get()) {
+      for (int p = 0; p < NUM_PAGES; p++) {
+        final CursorRemoteControlsPage trackPage = this.trackPages[t][p];
+        if (!pageIsListable(trackPage, p)) {
           continue;
         }
-        final String bound = this.trackBindings[t][k];
-        out.append(String.format("t%d.k%d     %-20s %-20s %-16s %s%n",
-          t + 1, k + 1,
-          trunc(track.name().get()), "(track)", trunc(knob.name().get()),
-          bound == null ? "" : "-> " + bound));
-        shown++;
-      }
-      for (int d = 0; d < NUM_DEVICES; d++) {
+        final String pageName = trunc(trackPage.getName().get());
+        final String coordPrefix = "t" + (t + 1) + (p == 0 ? "" : (".p" + (p + 1)));
         for (int k = 0; k < NUM_KNOBS; k++) {
-          final RemoteControl knob = this.knobs[t][d][k];
+          final RemoteControl knob = this.trackKnobs[t][p][k];
           if (!knob.exists().get()) {
             continue;
           }
-          final String bound = this.bindings[t][d][k];
-          out.append(String.format("t%d.d%d.k%d  %-20s %-20s %-16s %s%n",
-            t + 1, d + 1, k + 1,
-            trunc(track.name().get()), deviceName(t, d), trunc(knob.name().get()),
+          final String bound = this.trackBindings[t][p][k];
+          out.append(String.format("%-14s %-20s %-20s %-14s %-16s %s%n",
+            coordPrefix + ".k" + (k + 1),
+            trunc(track.name().get()), "(track)", pageName, trunc(knob.name().get()),
             bound == null ? "" : "-> " + bound));
           shown++;
         }
       }
+      for (int d = 0; d < NUM_DEVICES; d++) {
+        for (int p = 0; p < NUM_PAGES; p++) {
+          final CursorRemoteControlsPage devicePage = this.devicePages[t][d][p];
+          if (!pageIsListable(devicePage, p)) {
+            continue;
+          }
+          final String pageName = trunc(devicePage.getName().get());
+          final String coordPrefix =
+            "t" + (t + 1) + ".d" + (d + 1) + (p == 0 ? "" : (".p" + (p + 1)));
+          for (int k = 0; k < NUM_KNOBS; k++) {
+            final RemoteControl knob = this.knobs[t][d][p][k];
+            if (!knob.exists().get()) {
+              continue;
+            }
+            final String bound = this.bindings[t][d][p][k];
+            out.append(String.format("%-14s %-20s %-20s %-14s %-16s %s%n",
+              coordPrefix + ".k" + (k + 1),
+              trunc(track.name().get()), deviceName(t, d), pageName, trunc(knob.name().get()),
+              bound == null ? "" : "-> " + bound));
+            shown++;
+          }
+        }
+      }
     }
     out.append("=== ").append(shown).append(" remotes (banks: ").append(NUM_TRACKS)
-      .append(" tracks x ").append(NUM_DEVICES).append(" devices; deeper items not shown) ===");
+      .append(" tracks x ").append(NUM_DEVICES).append(" devices; deeper items not shown) ===\n");
+    out.append("=== probes ===\n");
+    for (int p = 0; p < NUM_PROBES; p++) {
+      final PinnableCursorDevice device = this.probeDevices[p];
+      if (!device.exists().get()) {
+        out.append(String.format("p%d          (no device%s)%n",
+          p + 1, device.isPinned().get() ? ", pinned" : ""));
+        continue;
+      }
+      for (int k = 0; k < NUM_KNOBS; k++) {
+        final RemoteControl knob = this.probeKnobs[p][k];
+        if (!knob.exists().get()) {
+          continue;
+        }
+        final String bound = this.probeBindings[p][k];
+        out.append(String.format("p%d.k%d      %-20s %-20s %-16s %s%n",
+          p + 1, k + 1,
+          trunc(this.probeTracks[p].name().get()), trunc(device.name().get()),
+          trunc(knob.name().get()), bound == null ? "" : "-> " + bound));
+      }
+    }
     emit(out.toString(), "remotes.txt");
   }
 
@@ -607,23 +910,30 @@ public class OscBridgeExtension extends ControllerExtension {
     final StringBuilder out =
       new StringBuilder("=== OSC Bridge send stats (" + (elapsed / 1000.0) + "s window) ===\n");
     for (int t = 0; t < NUM_TRACKS; t++) {
-      for (int k = 0; k < NUM_KNOBS; k++) {
-        final long count = this.trackCounts[t][k];
-        if (count > 0) {
-          out.append(String.format("t%d.k%d     %d updates, %.1f/sec -> %s%n",
-            t + 1, k + 1, count, count * 1000.0 / elapsed,
-            this.trackBindings[t][k]));
-          this.trackCounts[t][k] = 0;
+      for (int p = 0; p < NUM_PAGES; p++) {
+        final String coordPrefix = "t" + (t + 1) + (p == 0 ? "" : (".p" + (p + 1)));
+        for (int k = 0; k < NUM_KNOBS; k++) {
+          final long count = this.trackCounts[t][p][k];
+          if (count > 0) {
+            out.append(String.format("%-14s %d updates, %.1f/sec -> %s%n",
+              coordPrefix + ".k" + (k + 1), count, count * 1000.0 / elapsed,
+              this.trackBindings[t][p][k]));
+            this.trackCounts[t][p][k] = 0;
+          }
         }
       }
       for (int d = 0; d < NUM_DEVICES; d++) {
-        for (int k = 0; k < NUM_KNOBS; k++) {
-          final long count = this.updateCounts[t][d][k];
-          if (count > 0) {
-            out.append(String.format("t%d.d%d.k%d  %d updates, %.1f/sec -> %s%n",
-              t + 1, d + 1, k + 1, count, count * 1000.0 / elapsed,
-              this.bindings[t][d][k]));
-            this.updateCounts[t][d][k] = 0;
+        for (int p = 0; p < NUM_PAGES; p++) {
+          final String coordPrefix =
+            "t" + (t + 1) + ".d" + (d + 1) + (p == 0 ? "" : (".p" + (p + 1)));
+          for (int k = 0; k < NUM_KNOBS; k++) {
+            final long count = this.updateCounts[t][d][p][k];
+            if (count > 0) {
+              out.append(String.format("%-14s %d updates, %.1f/sec -> %s%n",
+                coordPrefix + ".k" + (k + 1), count, count * 1000.0 / elapsed,
+                this.bindings[t][d][p][k]));
+              this.updateCounts[t][d][p][k] = 0;
+            }
           }
         }
       }
