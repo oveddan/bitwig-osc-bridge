@@ -1,13 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
-import {
-  ApiError,
-  captureProbe,
-  putSlot,
-  releaseProbe,
-  setProbePage,
-  type Probe,
-  type Snapshot,
-} from '../api';
+import { ApiError, captureProbe, putSlot, releaseProbe, setProbePage, type Probe, type Snapshot } from '../api';
+import { slotIndexForCoord } from '../coord';
 import { useToast } from '../hooks/useToast';
 
 interface Props {
@@ -19,45 +12,46 @@ interface Props {
   onRefetch: () => Promise<void>;
 }
 
-function slotIndexForCoord(snapshot: Snapshot, coord: string): number {
-  for (let i = 0; i < snapshot.slots.length; i++) {
-    const text = snapshot.slots[i] || '';
-    const firstToken = text.trim().split(/\s+/)[0];
-    if (firstToken === coord) return i;
-  }
-  return -1;
-}
-
 export function ProbesPanel({ snapshot, selectedCoord, flashCoord, onFlashDone, onSelect, onRefetch }: Props) {
   const probes = snapshot.probes ?? [];
-  if (probes.length === 0) return null;
+  const noProbesAvailable = probes.length === 0;
 
   const pinnedProbes = probes.filter((p) => p.pinned);
   const firstUnpinned = probes.find((p) => !p.pinned) ?? null;
-  const allPinned = firstUnpinned === null;
+  const allPinned = !noProbesAvailable && firstUnpinned === null;
 
   return (
     <>
-      <div className="panel-head">
-        <h2>Probes</h2>
-      </div>
-      <div className="hint">select a probe knob, then click a Chromatik param to bind it</div>
-      <div className="panel-body">
-        <ProbeCaptureHead probe={firstUnpinned} allPinned={allPinned} onRefetch={onRefetch} />
-        <div className="probes-grid">
-          {pinnedProbes.map((probe) => (
-            <ProbeCard
-              key={probe.index}
-              probe={probe}
-              snapshot={snapshot}
-              selectedCoord={selectedCoord}
-              flashCoord={flashCoord}
-              onFlashDone={onFlashDone}
-              onSelect={onSelect}
-              onRefetch={onRefetch}
-            />
-          ))}
+      {noProbesAvailable ? null : (
+        <div className="hint">
+          select a probe knob, then click a Chromatik param to bind it
+          <div className="probe-explainer">
+            Probes fill the lowest free slot; the pN number is stable and is what your mappings reference.
+          </div>
         </div>
+      )}
+      <div className="panel-body">
+        {noProbesAvailable ? (
+          <div className="empty-msg">Probes require a newer OSC Bridge extension build.</div>
+        ) : (
+          <>
+            <ProbeCaptureHead probe={firstUnpinned} allPinned={allPinned} onRefetch={onRefetch} />
+            <div className="probes-grid">
+              {pinnedProbes.map((probe) => (
+                <ProbeCard
+                  key={probe.index}
+                  probe={probe}
+                  snapshot={snapshot}
+                  selectedCoord={selectedCoord}
+                  flashCoord={flashCoord}
+                  onFlashDone={onFlashDone}
+                  onSelect={onSelect}
+                  onRefetch={onRefetch}
+                />
+              ))}
+            </div>
+          </>
+        )}
       </div>
     </>
   );
@@ -162,7 +156,7 @@ function ProbeCard({
   return (
     <div className="probe-card">
       <div className="probe-head">
-        <span className="probe-idx">{probe.index}</span>
+        <span className="probe-idx">{`p${probe.index}`}</span>
         <span className="probe-breadcrumb">{breadcrumb || '—'}</span>
         <button className="btn" onClick={release}>
           release

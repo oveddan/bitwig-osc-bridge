@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError,
   bindParam as apiBindParam,
@@ -8,9 +8,9 @@ import {
   type ChromatikParamsResponse,
   type Snapshot,
 } from './api';
+import { resolveCoord } from './coord';
 import { StatusBar } from './components/StatusBar';
-import { RemotesPanel } from './components/RemotesPanel';
-import { ProbesPanel } from './components/ProbesPanel';
+import { BitwigPanel } from './components/BitwigPanel';
 import { SlotsPanel } from './components/SlotsPanel';
 import { ChromatikTree } from './components/ChromatikTree';
 import { ToastContext, useToastState } from './hooks/useToast';
@@ -23,6 +23,7 @@ export default function App() {
   const [selectedCoord, setSelectedCoord] = useState<string | null>(null);
   const [slotFocused, setSlotFocused] = useState(-1);
   const [flashCoord, setFlashCoord] = useState<string | null>(null);
+  const [flashSlot, setFlashSlot] = useState<number | null>(null);
   const [paramsCache, setParamsCache] = useState<ChromatikParamsResponse | 'unreachable' | null>(null);
 
   // Kept in a ref too so the poll loop (set up once) always sees the latest
@@ -114,17 +115,20 @@ export default function App() {
     setSelectedCoord((prev) => (prev === coord ? null : coord));
   }, []);
 
+  const clearSelection = useCallback(() => setSelectedCoord(null), []);
+
   const bindParam = useCallback(
     async (oscAddress: string) => {
       if (!selectedCoord) {
-        toast('select a remote first', 'err');
+        toast('select a Bitwig knob first (Probes or Browse)', 'err');
         return;
       }
       const coord = selectedCoord;
       try {
-        await apiBindParam(coord, oscAddress);
+        const { slot } = await apiBindParam(coord, oscAddress);
         toast('bound ' + coord + ' → ' + oscAddress, 'ok');
         setFlashCoord(coord);
+        setFlashSlot(slot - 1);
         await refetchStateSoon();
       } catch (e) {
         if (e instanceof ApiError && e.status === 409) {
@@ -136,6 +140,12 @@ export default function App() {
     },
     [selectedCoord, toast, refetchStateSoon],
   );
+
+  const selectedCoordLabel = useMemo(() => {
+    if (!selectedCoord) return null;
+    const resolved = resolveCoord(snapshot, selectedCoord);
+    return resolved.found ? resolved.label : null;
+  }, [snapshot, selectedCoord]);
 
   if (!snapshot) {
     return (
@@ -149,24 +159,9 @@ export default function App() {
     <ToastContext.Provider value={toastApi}>
       <StatusBar snapshot={snapshot} paramsCache={paramsCache} onOscTargetSaved={refetchStateSoon} />
       <div className="layout">
-        {(snapshot.probes ?? []).length > 0 ? (
-          <div className="col col-probes">
-            <div className="card">
-              <ProbesPanel
-                snapshot={snapshot}
-                selectedCoord={selectedCoord}
-                flashCoord={flashCoord}
-                onFlashDone={() => setFlashCoord(null)}
-                onSelect={selectRemote}
-                onRefetch={refetchStateSoon}
-              />
-            </div>
-          </div>
-        ) : null}
-
-        <div className="col col-remotes">
+        <div className="col col-bitwig">
           <div className="card">
-            <RemotesPanel
+            <BitwigPanel
               snapshot={snapshot}
               selectedCoord={selectedCoord}
               flashCoord={flashCoord}
@@ -193,6 +188,8 @@ export default function App() {
                 slotFocused={slotFocused}
                 onFocusChange={setSlotFocused}
                 onRefetch={refetchStateSoon}
+                flashSlot={flashSlot}
+                onFlashSlotDone={() => setFlashSlot(null)}
               />
             </div>
           </div>
@@ -202,6 +199,9 @@ export default function App() {
               paramsCache={paramsCache}
               onRefresh={() => loadChromatikParams(snapshot)}
               onBindParam={bindParam}
+              selectedCoord={selectedCoord}
+              selectedCoordLabel={selectedCoordLabel}
+              onClearSelection={clearSelection}
             />
           </div>
         </div>
