@@ -58,18 +58,42 @@ manual `npm` step is needed — just `node`/`npm` on the `PATH` Maven runs with.
 The embedded HTTP server's web page (remotes ↔ Chromatik params binding UI) lives
 in [`web-ui/`](web-ui) as a Vite + React + TypeScript app, not hand-written HTML.
 
-The Chromatik params panel (right-hand side) filters ~35,000 raw OSC params down
-to what's worth binding to a remote knob. A mode toggle at the top of the panel
+The page is two columns: a single **Bitwig** panel on the left, and **Mapping
+Slots** + **Chromatik Parameters** stacked on the right. Clicking a knob on
+the left arms it, then clicking a param on the right binds the two — the
+Chromatik panel's header always shows what's currently armed ("Binding →
+`p3.k2` · `<device>` / `<knob>`", with a ✕ to clear it) so the click target is
+never a guess.
+
+The Bitwig panel folds what used to be two side-by-side panels into one, with
+chips to switch mode:
+
+- **Probes** (the default) — 8 pinnable slots that follow whatever's selected
+  in Bitwig until captured; the intended way to reach devices nested too
+  deep for the static track/device banks (see below). Each probe card is
+  labeled with its coord prefix (`p1`…`p8`) rather than a bare number, since
+  that prefix is literally the `p1` in a `p1.k1` mapping; copy under the
+  capture button explains that probes fill the lowest free slot and that the
+  number is stable and referenced by your mappings. If the running extension
+  build predates probes support, the panel opens on Browse automatically
+  instead of dead-ending on an unsupported-feature message.
+- **Browse all remotes** — the full static track/device/knob bank tree (the
+  old "Bitwig Remotes" panel), for binding without capturing a probe first.
+
+The Chromatik params panel filters ~35,000 raw OSC params down to what's
+worth binding to a remote knob. A mode toggle at the top of the panel
 switches between two views:
 
 - **Macro controls** (the default) — only the macro slots of Chromatik's macro
   modulators (the "Knobs", "Triggers", and "Switches" modulators added in
   Chromatik's modulation section), grouped by owning modulator. Each group's
-  heading is the modulator's name, with its component path as dimmed secondary
-  text beneath — several modulators often share a name (e.g. "Levels"), so the
-  path is what tells them apart. The header shows "{n} macros · {m} modulators";
-  on a real rig this narrows ~35,541 total params down to ~304 macro params
-  across 38 modulators.
+  heading is a readable breadcrumb built from the channel/pattern/effect
+  *names* along the modulator's component path (e.g. "Thunderstorm › Rack ›
+  Colorization"), so groups from the same channel cluster together instead of
+  being told apart by a raw `/lx/mixer/channel/4/...` path — that raw path is
+  still there, just moved to a hover tooltip. The header shows "{n} macros ·
+  {m} modulators"; on a real rig this narrows ~35,541 total params down to
+  ~304 macro params across 38 modulators.
 - **All parameters** — the full component tree. A category chip row above the
   search box — Knobs, Triggers, Enums & selectors, Other — toggles which LX
   parameter types are included (Knobs and Triggers on by default; a "{shown} of
@@ -82,6 +106,11 @@ field from chromatik-mcp when present, falling back to matching OSC addresses
 ending in `/macroN` otherwise — both signals identify the same params, but
 `componentType` requires a chromatik-mcp build that emits it plus a Chromatik
 restart to take effect.
+
+Mapping Slots also got more readable: each filled slot shows a small
+resolved line — source device/knob → param address tail — above the raw,
+still directly editable `coord /address` text. After a bind, the slot row
+you just wrote to flashes so you can find it in the list of 16.
 
 ```sh
 cd web-ui

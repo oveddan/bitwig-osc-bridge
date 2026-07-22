@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { ApiError, putSlot, type Remote, type Snapshot } from '../api';
+import { slotIndexForCoord } from '../coord';
 import { useToast } from '../hooks/useToast';
 
 interface Props {
@@ -12,15 +13,6 @@ interface Props {
 }
 
 const TRACK_REMOTE_KEY = ' track-remote';
-
-function slotIndexForCoord(snapshot: Snapshot, coord: string): number {
-  for (let i = 0; i < snapshot.slots.length; i++) {
-    const text = snapshot.slots[i] || '';
-    const firstToken = text.trim().split(/\s+/)[0];
-    if (firstToken === coord) return i;
-  }
-  return -1;
-}
 
 export function RemotesPanel({ snapshot, selectedCoord, flashCoord, onFlashDone, onSelect, onRefetch }: Props) {
   const { toast } = useToast();
@@ -68,7 +60,6 @@ export function RemotesPanel({ snapshot, selectedCoord, flashCoord, onFlashDone,
   return (
     <>
       <div className="panel-head">
-        <h2>Bitwig Remotes</h2>
         <input
           className="filter"
           placeholder="filter remotes…"

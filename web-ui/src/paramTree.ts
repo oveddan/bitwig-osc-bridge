@@ -135,19 +135,79 @@ function macroSlotIndex(param: ChromatikParam): number {
 export interface MacroGroup {
   componentPath: string;
   componentLabel: string;
+  breadcrumb: string[];
   params: ChromatikParam[];
+}
+
+// Build a componentPath -> componentLabel map from the FULL param list in a
+// single pass. Every param carries its own component's label, so this is
+// derivable purely from /osc-params — first writer wins (they agree anyway,
+// since every param under the same component reports the same label).
+export function buildComponentLabelMap(params: ChromatikParam[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const p of params) {
+    if (p.componentPath && p.componentLabel && !map.has(p.componentPath)) {
+      map.set(p.componentPath, p.componentLabel);
+    }
+  }
+  return map;
+}
+
+// Walk a componentPath's ancestor prefixes and emit human names for each
+// channel/pattern/effect level, e.g.
+//   /lx/mixer/channel/4/pattern/1/pattern/2/modulation/modulator/3
+//   -> ["Thunderstorm", "Rack", "Colorization"]
+// "/lx", "/mixer", "/modulation" are structural noise and skipped; the
+// "modulator/N" suffix is skipped too (and ends the walk) since the
+// modulator itself is already shown as the group's main label.
+export function breadcrumbFor(componentPath: string, labelMap: Map<string, string>): string[] {
+  const segments = (componentPath || '').split('/').filter(Boolean);
+  const crumbs: string[] = [];
+  let curPath = '';
+  let i = 0;
+  while (i < segments.length) {
+    const seg = segments[i];
+    if (seg === 'lx' || seg === 'mixer' || seg === 'modulation') {
+      curPath += '/' + seg;
+      i++;
+      continue;
+    }
+    if (seg === 'modulator') {
+      // the modulator itself is the group's own label — stop here.
+      break;
+    }
+    if (seg === 'channel' || seg === 'pattern' || seg === 'effect') {
+      const num = segments[i + 1];
+      curPath += '/' + seg + (num !== undefined ? '/' + num : '');
+      i += 2;
+      const label = labelMap.get(curPath);
+      const fallback = seg === 'channel' ? `Channel ${num}` : seg === 'pattern' ? `Pattern ${num}` : `Effect ${num}`;
+      crumbs.push(label || fallback);
+      continue;
+    }
+    // Unrecognized segment kind — skip defensively rather than crash.
+    curPath += '/' + seg;
+    i++;
+  }
+  return crumbs;
 }
 
 // Group macro params by their owning modulator (componentPath), once per
 // fetch. Params within a group are sorted macro1..macro8.
 export function buildMacroGroups(params: ChromatikParam[]): MacroGroup[] {
+  const labelMap = buildComponentLabelMap(params);
   const groups = new Map<string, MacroGroup>();
   for (const p of params) {
     if (!isMacroParam(p)) continue;
     const key = p.componentPath || '';
     let group = groups.get(key);
     if (!group) {
-      group = { componentPath: key, componentLabel: p.componentLabel || key || '(unlabeled)', params: [] };
+      group = {
+        componentPath: key,
+        componentLabel: p.componentLabel || key || '(unlabeled)',
+        breadcrumb: breadcrumbFor(key, labelMap),
+        params: [],
+      };
       groups.set(key, group);
     }
     group.params.push(p);
@@ -156,7 +216,12 @@ export function buildMacroGroups(params: ChromatikParam[]): MacroGroup[] {
   for (const g of out) {
     g.params.sort((a, b) => macroSlotIndex(a) - macroSlotIndex(b));
   }
-  out.sort((a, b) => a.componentLabel.localeCompare(b.componentLabel) || a.componentPath.localeCompare(b.componentPath));
+  out.sort(
+    (a, b) =>
+      a.breadcrumb.join('/').localeCompare(b.breadcrumb.join('/')) ||
+      a.componentLabel.localeCompare(b.componentLabel) ||
+      a.componentPath.localeCompare(b.componentPath),
+  );
   return out;
 }
 

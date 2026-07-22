@@ -225,9 +225,8 @@ input, button, select { font-family: inherit; font-size: inherit; color: inherit
   min-width: 0;
 }
 
-/* Probes is the primary workflow: widest column, leftmost. */
-.col-probes { flex: 1.5; }
-.col-remotes { flex: 1; }
+/* Bitwig (probes/remotes) is the primary workflow: widest column, leftmost. */
+.col-bitwig { flex: 1.5; }
 .col-aside { flex: 1; gap: var(--space-4); }
 
 .card {
@@ -292,6 +291,23 @@ input, button, select { font-family: inherit; font-size: inherit; color: inherit
   font-size: var(--text-xs);
   white-space: nowrap;
 }
+.binding-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+.binding-status__text { color: var(--text); }
+.binding-status__text.dim { color: var(--text-faint); }
+.binding-status__text code {
+  font-family: var(--mono);
+  background: var(--accent-dim);
+  color: var(--accent-strong);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+  padding: 1px 5px;
+}
+.binding-status__clear { visibility: visible; }
 .panel-head h2 {
   font-size: var(--text-xs);
   text-transform: uppercase;
@@ -408,9 +424,32 @@ tr.remote-row:hover .clear-btn,
 .clear-btn:hover { color: var(--danger); background: var(--danger-dim); }
 
 /* ==========================================================================
+   Bitwig panel (Probes + Browse-all-remotes, one column with a mode toggle)
+   ========================================================================== */
+.bitwig-mode-slot {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.bitwig-mode-slot.is-hidden { display: none; }
+
+/* ==========================================================================
    Mapping slots
    ========================================================================== */
 .slots-list { padding: var(--space-3) var(--space-4); }
+.slot-row-wrap { border-radius: var(--radius-sm); }
+.slot-row-wrap.flash { animation: flash 0.9s ease; }
+.slot-resolved {
+  padding: 0 var(--space-1) 2px calc(20px + var(--space-3) + var(--space-1));
+  font-size: var(--text-xs);
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.slot-resolved.dim { color: var(--text-faint); }
+.slot-resolved-arrow { color: var(--text-faint); }
 .slot-row {
   display: flex;
   align-items: center;
@@ -486,9 +525,13 @@ tr.remote-row:hover .clear-btn,
   font-family: var(--mono);
   color: var(--text-faint);
   font-size: var(--text-xs);
-  width: 16px;
+  width: 24px;
   text-align: right;
   flex: none;
+}
+.probe-explainer {
+  margin-top: var(--space-1);
+  color: var(--text-faint);
 }
 .probe-breadcrumb {
   flex: 1;
@@ -630,9 +673,8 @@ tr.remote-row:hover .clear-btn,
     overflow-x: hidden;
   }
   .col { min-height: unset; }
-  .col-probes { order: 1; flex: none; }
-  .col-remotes { order: 2; flex: none; max-height: 420px; }
-  .col-aside { order: 3; flex: none; }
+  .col-bitwig { order: 1; flex: none; max-height: 520px; }
+  .col-aside { order: 2; flex: none; }
   .card-slots { max-height: none; }
   .card-chromatik { min-height: 320px; }
   .statusbar { flex-wrap: wrap; row-gap: var(--space-2); }

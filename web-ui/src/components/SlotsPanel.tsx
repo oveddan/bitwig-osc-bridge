@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, putSlot, type Snapshot } from '../api';
+import { resolveCoord } from '../coord';
 import { useToast } from '../hooks/useToast';
 
 interface Props {
@@ -7,9 +8,11 @@ interface Props {
   slotFocused: number;
   onFocusChange: (index: number) => void;
   onRefetch: () => Promise<void>;
+  flashSlot: number | null;
+  onFlashSlotDone: () => void;
 }
 
-export function SlotsPanel({ snapshot, slotFocused, onFocusChange, onRefetch }: Props) {
+export function SlotsPanel({ snapshot, slotFocused, onFocusChange, onRefetch, flashSlot, onFlashSlotDone }: Props) {
   return (
     <div className="slots-list">
       {snapshot.slots.map((text, i) => (
@@ -21,10 +24,23 @@ export function SlotsPanel({ snapshot, slotFocused, onFocusChange, onRefetch }: 
           onFocus={() => onFocusChange(i)}
           onBlur={() => onFocusChange(-1)}
           onRefetch={onRefetch}
+          snapshot={snapshot}
+          flash={flashSlot === i}
+          onFlashDone={onFlashSlotDone}
         />
       ))}
     </div>
   );
+}
+
+// Split "coord /osc/address" into its two parts the same way the server
+// parses slot text, for the readable resolved line.
+function splitSlotText(text: string): { coord: string; address: string } | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const idx = trimmed.search(/\s/);
+  if (idx < 0) return { coord: trimmed, address: '' };
+  return { coord: trimmed.slice(0, idx), address: trimmed.slice(idx + 1).trim() };
 }
 
 function SlotRow({
@@ -34,6 +50,9 @@ function SlotRow({
   onFocus,
   onBlur,
   onRefetch,
+  snapshot,
+  flash,
+  onFlashDone,
 }: {
   index: number;
   text: string;
@@ -41,6 +60,9 @@ function SlotRow({
   onFocus: () => void;
   onBlur: () => void;
   onRefetch: () => Promise<void>;
+  snapshot: Snapshot;
+  flash: boolean;
+  onFlashDone: () => void;
 }) {
   const { toast } = useToast();
   const [value, setValue] = useState(text);
@@ -73,8 +95,26 @@ function SlotRow({
     }
   }
 
+  const parsed = splitSlotText(text);
+  const resolved = parsed ? resolveCoord(snapshot, parsed.coord) : null;
+  const addressTail = parsed ? parsed.address.slice(parsed.address.lastIndexOf('/') + 1) || parsed.address : '';
+
   return (
-    <div>
+    <div
+      className={'slot-row-wrap' + (flash ? ' flash' : '')}
+      onAnimationEnd={flash ? onFlashDone : undefined}
+    >
+      {resolved ? (
+        <div className={'slot-resolved' + (resolved.found ? '' : ' dim')}>
+          {resolved.found ? (
+            <>
+              {resolved.label} <span className="slot-resolved-arrow">→</span> {addressTail}
+            </>
+          ) : (
+            <>{parsed!.coord} (unresolved)</>
+          )}
+        </div>
+      ) : null}
       <div className="slot-row">
         <span className="slot-idx">{index + 1}</span>
         <input

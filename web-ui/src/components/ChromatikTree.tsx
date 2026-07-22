@@ -17,6 +17,9 @@ interface Props {
   paramsCache: ChromatikParamsResponse | 'unreachable' | null;
   onRefresh: () => void;
   onBindParam: (oscAddress: string) => void;
+  selectedCoord: string | null;
+  selectedCoordLabel: string | null;
+  onClearSelection: () => void;
 }
 
 type Row =
@@ -38,7 +41,15 @@ const CATEGORY_CHIPS: { category: ParamCategory; label: string }[] = [
 
 const DEFAULT_CATEGORIES = new Set<ParamCategory>(['knob', 'trigger']);
 
-export function ChromatikTree({ chromatikEnabled, paramsCache, onRefresh, onBindParam }: Props) {
+export function ChromatikTree({
+  chromatikEnabled,
+  paramsCache,
+  onRefresh,
+  onBindParam,
+  selectedCoord,
+  selectedCoordLabel,
+  onClearSelection,
+}: Props) {
   const [mode, setMode] = useState<Mode>('macros');
   const [filter, setFilter] = useState('');
   const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({});
@@ -246,6 +257,21 @@ export function ChromatikTree({ chromatikEnabled, paramsCache, onRefresh, onBind
   return (
     <>
       <div className="panel-head panel-head-stack">
+        <div className="binding-status">
+          {selectedCoord ? (
+            <>
+              <span className="binding-status__text">
+                Binding → <code>{selectedCoord}</code>
+                {selectedCoordLabel ? <> · {selectedCoordLabel}</> : null}
+              </span>
+              <button type="button" className="clear-btn binding-status__clear" title="clear selection" onClick={onClearSelection}>
+                ✕
+              </button>
+            </>
+          ) : (
+            <span className="binding-status__text dim">select a Bitwig knob first</span>
+          )}
+        </div>
         <div className="chip-row" role="group" aria-label="Parameter view">
           <button
             type="button"
@@ -308,10 +334,10 @@ function MacroGroupRow({
   onToggle: () => void;
 }) {
   return (
-    <div className="tree-row" style={{ paddingLeft: 14 }} onClick={onToggle}>
+    <div className="tree-row" style={{ paddingLeft: 14 }} onClick={onToggle} title={group.componentPath}>
       <span className="tree-toggle">{expanded ? '▾' : '▸'}</span>
       <span className="tree-name">{group.componentLabel}</span>
-      <span className="macro-group-path">{group.componentPath}</span>
+      <span className="macro-group-path">{group.breadcrumb.join(' › ')}</span>
       <span className="tree-count">{group.params.length}</span>
     </div>
   );
