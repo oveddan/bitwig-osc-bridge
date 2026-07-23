@@ -58,6 +58,13 @@ export interface ChromatikParam {
   min?: number;
   max?: number;
   normalized?: number;
+  // StringParameter value (e.g. macro label1..8). Absent until chromatik-mcp
+  // ships it and Chromatik is restarted — always guard, never assume present.
+  value?: string;
+  // Set only on macro-group params by buildMacroGroups() when a sibling
+  // labelN param carries a custom name that differs from the default label
+  // ("K1" etc). Never present on params from buildParamTree()/'all' mode.
+  displayName?: string;
 }
 
 export interface ChromatikParamsResponse {

@@ -620,11 +620,22 @@ tr.remote-row:hover .clear-btn,
 }
 .tree-name { color: var(--accent); font-size: var(--text-sm); font-weight: 500; }
 .tree-comp-label { color: var(--text-dim); font-size: var(--text-sm); }
-.macro-group-path {
-  color: var(--text-faint);
-  font-family: var(--mono);
-  font-size: var(--text-xs);
+.macro-group-heading {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
 }
+.macro-group-breadcrumb {
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  font-weight: 400;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.macro-group-sep { color: var(--text-faint); font-size: var(--text-sm); flex-shrink: 0; }
+.macro-group-label { color: var(--accent); font-size: var(--text-sm); font-weight: 500; flex-shrink: 0; }
 .macro-empty-msg {
   padding: var(--space-7) var(--space-6);
   color: var(--text-faint);

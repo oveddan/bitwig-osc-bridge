@@ -86,14 +86,26 @@ switches between two views:
 
 - **Macro controls** (the default) — only the macro slots of Chromatik's macro
   modulators (the "Knobs", "Triggers", and "Switches" modulators added in
-  Chromatik's modulation section), grouped by owning modulator. Each group's
-  heading is a readable breadcrumb built from the channel/pattern/effect
-  *names* along the modulator's component path (e.g. "Thunderstorm › Rack ›
-  Colorization"), so groups from the same channel cluster together instead of
-  being told apart by a raw `/lx/mixer/channel/4/...` path — that raw path is
-  still there, just moved to a hover tooltip. The header shows "{n} macros ·
-  {m} modulators"; on a real rig this narrows ~35,541 total params down to
-  ~304 macro params across 38 modulators.
+  Chromatik's modulation section), organized as a channel tree instead of a
+  flat list: "Global" (engine-level modulators with no owning channel) is
+  pinned first, then channels alphabetically, each an expandable node
+  (expanded by default) that shows the channel name once alongside its total
+  macro count. A channel's modulator groups nest inside it, with any
+  intermediate pattern/effect names on the way to the modulator dimmed in the
+  group heading (e.g. "Rack › Colorization" dimmed under the "Thunderstorm"
+  channel node, with the modulator's own label at full weight after it) —
+  previously every group repeated the channel name in its own heading. The
+  raw `/lx/mixer/channel/4/...` path is still there, just moved to a hover
+  tooltip. The header shows "{n} macros · {m} modulators · {c} channels"; on
+  a real rig this narrows ~35,541 total params down to ~304 macro params
+  across 38 modulators. If a macro knob has been given a custom name in
+  Chromatik — a sibling `StringParameter`'s `value` field, e.g.
+  `.../macros/label3` next to `.../macros/macro3` — its slot renders as "K1
+  (YourName)" with the default label and OSC address moved to a hover
+  tooltip; this needs a chromatik-mcp build that supplies
+  `StringParameter.value` (not yet released) plus a Chromatik restart to
+  pick it up, otherwise slots just show plain defaults (K1..K8/T1..T8) as
+  before.
 - **All parameters** — the full component tree. A category chip row above the
   search box — Knobs, Triggers, Enums & selectors, Other — toggles which LX
   parameter types are included (Knobs and Triggers on by default; a "{shown} of
