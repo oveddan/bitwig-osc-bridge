@@ -185,19 +185,46 @@ export function breadcrumbFor(componentPath: string, labelMap: Map<string, strin
       crumbs.push(label || fallback);
       continue;
     }
-    // Unrecognized segment kind — skip defensively rather than crash.
+    // Unrecognized segment kind (e.g. "palette") — use a resolvable label
+    // for this prefix if the params carry one, otherwise skip defensively
+    // rather than crash.
     curPath += '/' + seg;
+    const label = labelMap.get(curPath);
+    if (label) crumbs.push(label);
     i++;
   }
+  // Non-channel roots (e.g. a bare engine-level modulator directly under
+  // /lx/modulation/modulator/N) have no ancestor breadcrumb at all — label
+  // them explicitly rather than leaving the group heading blank.
+  if (crumbs.length === 0) crumbs.push('Global');
   return crumbs;
 }
+
+// Sibling StringParameter that carries a macro slot's custom (user-renamed)
+// label, e.g. .../macros/label3 next to .../macros/macro3. Only meaningful
+// once chromatik-mcp emits StringParameter.value — see ChromatikParam.value.
+const MACRO_LABEL_ADDRESS_RE = /\/label(\d+)$/;
 
 // Group macro params by their owning modulator (componentPath), once per
 // fetch. Params within a group are sorted macro1..macro8.
 export function buildMacroGroups(params: ChromatikParam[]): MacroGroup[] {
   const labelMap = buildComponentLabelMap(params);
   const groups = new Map<string, MacroGroup>();
+  // componentPath -> (macro slot index -> custom label), gathered in the
+  // same pass over the full param list so this stays a single scan.
+  const customLabels = new Map<string, Map<number, string>>();
   for (const p of params) {
+    const labelMatch = p.oscAddress.match(MACRO_LABEL_ADDRESS_RE);
+    if (labelMatch && typeof p.value === 'string' && p.value.trim()) {
+      const key = p.componentPath || '';
+      let slots = customLabels.get(key);
+      if (!slots) {
+        slots = new Map();
+        customLabels.set(key, slots);
+      }
+      slots.set(parseInt(labelMatch[1], 10), p.value);
+    }
+
     if (!isMacroParam(p)) continue;
     const key = p.componentPath || '';
     let group = groups.get(key);
@@ -215,6 +242,22 @@ export function buildMacroGroups(params: ChromatikParam[]): MacroGroup[] {
   const out = Array.from(groups.values());
   for (const g of out) {
     g.params.sort((a, b) => macroSlotIndex(a) - macroSlotIndex(b));
+    // Second pass, but only over this group's ~8 macro params (not the full
+    // payload) — attach displayName ("K1 (CustomName)") wherever a sibling
+    // labelN param supplied a custom name that differs from the default.
+    // Params are shallow-copied rather than mutated in place, since the
+    // same param objects are also referenced by the full 'all params' list.
+    const slots = customLabels.get(g.componentPath);
+    if (slots && slots.size) {
+      g.params = g.params.map((p) => {
+        const custom = slots.get(macroSlotIndex(p));
+        const defaultLabel = p.label || '';
+        if (custom && custom !== defaultLabel) {
+          return { ...p, displayName: `${defaultLabel} (${custom})` };
+        }
+        return p;
+      });
+    }
   }
   out.sort(
     (a, b) =>
@@ -222,6 +265,47 @@ export function buildMacroGroups(params: ChromatikParam[]): MacroGroup[] {
       a.componentLabel.localeCompare(b.componentLabel) ||
       a.componentPath.localeCompare(b.componentPath),
   );
+  return out;
+}
+
+// Group MacroGroups by the channel (or "Global") they live under — the head
+// of each group's breadcrumb — so the tree renders one node per channel with
+// its modulator groups nested inside, instead of repeating the channel name
+// on every group heading.
+export interface MacroChannelNode {
+  name: string;
+  groups: MacroGroup[];
+  paramCount: number;
+}
+
+export function buildMacroChannels(groups: MacroGroup[]): MacroChannelNode[] {
+  const byChannel = new Map<string, MacroGroup[]>();
+  for (const g of groups) {
+    const name = g.breadcrumb[0] || 'Global';
+    let arr = byChannel.get(name);
+    if (!arr) {
+      arr = [];
+      byChannel.set(name, arr);
+    }
+    arr.push(g);
+  }
+  const out: MacroChannelNode[] = [];
+  for (const [name, channelGroups] of byChannel) {
+    out.push({
+      name,
+      groups: channelGroups,
+      paramCount: channelGroups.reduce((n, g) => n + g.params.length, 0),
+    });
+  }
+  // "Global" always first, then channels alphabetically. Groups within a
+  // channel are already in buildMacroGroups' sorted order (breadcrumb was
+  // the primary sort key there, so same-channel groups stayed contiguous
+  // and relatively ordered).
+  out.sort((a, b) => {
+    if (a.name === 'Global') return b.name === 'Global' ? 0 : -1;
+    if (b.name === 'Global') return 1;
+    return a.name.localeCompare(b.name);
+  });
   return out;
 }
 
